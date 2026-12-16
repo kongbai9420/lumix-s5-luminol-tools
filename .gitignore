@@ -1,0 +1,20 @@
+# 上游 Luminol 仓库、本地构建脚本与开发笔记不提交到 GitHub（仓库仅保留源码）
+上游仓库/
+脚本/
+文档/
+
+# 编译产物随 GitHub Releases 分发，不提交大二进制到 Git 历史
+构建产物/*.s5p
+构建产物/*.BIN
+构建产物/*.exe
+构建产物/*.bak
+
+# 临时与系统文件
+*.o
+*.elf
+*.su
+*.map
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
