@@ -739,7 +739,7 @@ namespace DeployCleanSD
 <Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
         xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
         Title='LUMIX S5 Luminol 增强插件工具箱'
-        Width='780' Height='1018'
+        Width='780' Height='1032'
         ResizeMode='CanMinimize'
         WindowStartupLocation='CenterScreen'
         Background='#0E1116'
@@ -1066,7 +1066,7 @@ namespace DeployCleanSD
                                 <TextBlock Text='1. 机内安全清卡（不删插件和滤镜）' Foreground='#F0F3F7' FontSize='13' FontWeight='Bold'/>
                                 <TextBlock x:Name='TxtSizeCleanSd' Text='  (cleansd.s5p · 4.7 KB)' Foreground='#7E8999' FontSize='11.2' VerticalAlignment='Center'/>
                             </StackPanel>
-                            <TextBlock Text='清空照片视频但完整保留插件、LUT 滤镜、音效和设置（默认不删加锁照片），不怕原厂格式化误删插件。用法：装好后进相机 Luminol 菜单 →「安全清卡」里一键清理。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
+                            <TextBlock Text='清空照片视频但 100% 保留插件、LUT 滤镜、音效和设置（默认不删加锁照片），再也不怕原厂格式化误删插件。用法：装好进相机 Luminol →「安全清卡」一键清理（通用 3.0.1~3.5.0）。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
                         </StackPanel>
                     </DockPanel>
                 </CheckBox>
@@ -1083,7 +1083,7 @@ namespace DeployCleanSD
                                 <TextBlock Text='2. 快捷键一键打开 Luminol 菜单' Foreground='#F0F3F7' FontSize='13' FontWeight='Bold'/>
                                 <TextBlock x:Name='TxtSizeMenuKey' Text='  (menukey.s5p · 0.6 KB)' Foreground='#7E8999' FontSize='11.2' VerticalAlignment='Center'/>
                             </StackPanel>
-                            <TextBlock Text='在拍照取景界面按一下实体键就能直接弹出 Luminol 菜单，不用每次进深层设置翻找。装好后在机内「全局设置 → 按键映射」里自选一个顺手的键绑定即可。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
+                            <TextBlock Text='拍照取景界面按一下实体键即可秒开 Luminol，不用每次钻深层设置翻找。用法：装好进机内「全局设置 → 按键映射」绑定顺手实体键即可（通用 3.0.1~3.5.0）。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
                         </StackPanel>
                     </DockPanel>
                 </CheckBox>
@@ -1097,10 +1097,10 @@ namespace DeployCleanSD
                         </Border>
                         <StackPanel>
                             <StackPanel Orientation='Horizontal'>
-                                <TextBlock Text='3. 自定义快门/对焦声音（支持中文音效库）' Foreground='#F0F3F7' FontSize='13' FontWeight='Bold'/>
-                                <TextBlock x:Name='TxtSizeSfxLib' Text='  (sfx.s5p · 11.4 KB)' Foreground='#7E8999' FontSize='11.2' VerticalAlignment='Center'/>
+                                <TextBlock Text='3. 机内中文音效库（菜单重构 · 告别插电脑刷槽位）' Foreground='#F0F3F7' FontSize='13' FontWeight='Bold'/>
+                                <TextBlock x:Name='TxtSizeSfxLib' Text='  (sfx.s5p · 12.0 KB)' Foreground='#7E8999' FontSize='11.2' VerticalAlignment='Center'/>
                             </StackPanel>
-                            <TextBlock Text='把快门/对焦音换成佳能/哈苏/胶片机或趣味音效，也能关闭对焦音。注意：必须通过上方「在线音效库」或「导入本地音效」导入才能自动转码并显示中文名（勿手动直接复制到 SFX 文件夹）。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
+                            <TextBlock Text='告别原版“电脑写死槽位、换声必拔卡”！点上方按钮一次批量导入最多 64 首，机内 00→27 顺序直白命名、自动扫描免刷新、中文名先试听再保存（重启自动生效，可静音对焦音；通用 3.0.1~3.5.0，勿手动直拷 SFX）。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
                         </StackPanel>
                     </DockPanel>
                 </CheckBox>
@@ -1117,7 +1117,7 @@ namespace DeployCleanSD
                                 <TextBlock Text='4. 菜单交互优化：打开后先选左侧功能栏' Foreground='#F0F3F7' FontSize='13' FontWeight='Bold'/>
                                 <TextBlock x:Name='TxtSizeCore' Text='  (S5_DK.BIN · 82.9 KB)' Foreground='#F0AD14' FontSize='11.2' VerticalAlignment='Center'/>
                             </StackPanel>
-                            <TextBlock Text='原版进 Luminol 会直入 LUT，装此项后默认停在左侧栏直接挑插件。已内置双版核心（S5助手 3.0.1~3.2.2 旧版 &amp; S5助手 3.5.0 触摸菜单新版），插卡自动匹配绝不跨版覆盖；若日后升级更高版助手，请先还原原版 S5_DK.BAK。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
+                            <TextBlock Text='原版进 Luminol 会直入 LUT，切插件得先按左键退出；装此项后默认停在左侧栏直接挑插件。内置 3.2.2 旧版与 3.5.0 触摸新版双核心，插卡自动匹配绝不跨版覆盖（自动备份 S5_DK.BAK，随时可还原）。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
                         </StackPanel>
                     </DockPanel>
                 </CheckBox>
@@ -1191,7 +1191,7 @@ namespace DeployCleanSD
 <Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
         xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
         Title='关于 · LUMIX S5 Luminol 增强插件工具箱'
-        Width='560' Height='596'
+        Width='560' Height='626'
         ResizeMode='NoResize'
         WindowStartupLocation='CenterOwner'
         Background='#0E1116'
@@ -2757,9 +2757,10 @@ namespace DeployCleanSD
                 "内置模块（含 S5VER1 内嵌版本号，支持自动升级校验）：\n" +
                 "  • cleansd.s5p — 安全清卡插件 v{1}（{2:N0} 字节）\n" +
                 "  • menukey.s5p — Luminol 菜单快捷键插件 v{3}（{4:N0} 字节）\n" +
-                "  • sfx.s5p — 增强版音频库提示音插件 v{5}（{6:N0} 字节）\n" +
+                "  • sfx.s5p — 机内中文音效库与重构菜单 v{5}（{6:N0} 字节）\n" +
                 "  • S5_DK.BIN (3.2.2 版) — 适配 S5助手 3.0.1~3.2.2（v{7} · {8:N0} 字节）\n" +
-                "  • S5_DK.BIN (3.5.0 版) — 适配 S5助手 3.5.0 触摸菜单/插件管理（v{9} · {10:N0} 字节）",
+                "  • S5_DK.BIN (3.5.0 版) — 适配 S5助手 3.5.0 触摸菜单/插件管理（v{9} · {10:N0} 字节）\n" +
+                "  • lut17_512.s5p — LUT 512 上限扩容版（仅 3.5.0 · v{11} · {12:N0} 字节）",
                 _pluginAbiMajor,
                 _cleanSdVer != null ? _cleanSdVer.ToString(3) : "?",
                 _cleanSdBytes != null ? _cleanSdBytes.Length : 0,
@@ -2770,7 +2771,9 @@ namespace DeployCleanSD
                 _coreL1Ver != null ? _coreL1Ver.ToString(3) : "?",
                 _coreBytes != null ? _coreBytes.Length : 0,
                 _core350L1Ver != null ? _core350L1Ver.ToString(3) : "?",
-                _core350Bytes != null ? _core350Bytes.Length : 0);
+                _core350Bytes != null ? _core350Bytes.Length : 0,
+                _lut512Ver != null ? _lut512Ver.ToString(3) : "?",
+                _lut512Bytes != null ? _lut512Bytes.Length : 0);
 
             var btnAuthorGh = (Button)about.FindName("BtnOpenAuthorGitHub");
             btnAuthorGh.Click += (s, e) => { try { Process.Start(UpdateChecker.REPO_URL); } catch { } };
