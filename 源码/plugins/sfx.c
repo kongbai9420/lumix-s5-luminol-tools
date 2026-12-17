@@ -150,13 +150,13 @@ static const uint8_t SLOT_ORDER[SFX_SLOT_COUNT] = {
 };
 
 static const char *const SLOT_ENUM_LABELS[SFX_SLOT_COUNT] = {
-    "00 自拍音",  "01 对焦音1", "02 对焦音2", "03 对焦音3",
-    "04 警告音",  "05 状态长",  "06 录制音",  "07 长完成",
-    "08 短单音",  "09 长单音",  "10 双音尾",  "11 电快连1",
-    "12 电快连2", "13 电快连3", "14 慢门开1", "15 慢门开2",
-    "16 慢门开3", "17 慢门闭1", "18 慢门闭2", "19 慢门闭3",
-    "20 电快单1", "21 电快单2", "22 电快单3", "23 极短音",
-    "24 定时音",  "25 备用25",  "26 备用26",  "27 循环警",
+    "00 自拍倒计时", "01 对焦音(音1)", "02 对焦音(音2)", "03 对焦音(音3)",
+    "04 警告提示音", "05 状态长音",   "06 录像开始音",  "07 完成长音",
+    "08 短滴音",     "09 长滴音",     "10 双滴音",      "11 电子连拍(音1)",
+    "12 电子连拍(音2)", "13 电子连拍(音3)", "14 慢门开启(音1)", "15 慢门开启(音2)",
+    "16 慢门开启(音3)", "17 慢门关闭(音1)", "18 慢门关闭(音2)", "19 慢门关闭(音3)",
+    "20 电子快门(音1)", "21 电子快门(音2)", "22 电子快门(音3)", "23 按键短音",
+    "24 定时快门音", "25 备用音25",   "26 备用音26",    "27 循环警告音",
 };
 
 /* ============================================================================
@@ -1026,6 +1026,7 @@ static void sfx_set_sel_slot(void *ctx, int32_t v) {
     if (v < 0) v = 0;
     if (v >= (int32_t)SFX_SLOT_COUNT) v = (int32_t)(SFX_SLOT_COUNT - 1u);
     *(int32_t *)ctx = v;
+    if (!s_lib_scanned) (void)sfx_scan_library();
     sfx_sync_lib_sel_to_slot(selected_slot_id());
     if (s_api) s_api->ui_invalidate();
 }
@@ -1056,15 +1057,15 @@ static void sfx_fmt_lib_sel(void *ctx, char *buf, uint32_t max_len) {
     if (max_len < 8u) return;
     buf[0] = '\0';
     if (!s_lib_scanned) {
-        str_append(buf, &pos, max_len, "点刷新扫描SFX");
+        str_append(buf, &pos, max_len, "扫描中...");
         return;
     }
     if (s_lib_cnt == 0u) {
-        str_append(buf, &pos, max_len, "SFX目录无WAV");
+        str_append(buf, &pos, max_len, "无可用音效");
         return;
     }
     if (s_lib_sel <= 0 || (uint32_t)s_lib_sel > s_lib_cnt) {
-        str_append(buf, &pos, max_len, "恢复原厂默认");
+        str_append(buf, &pos, max_len, "原厂默认");
     } else {
         str_append_u32(buf, &pos, max_len, (uint32_t)s_lib_sel);
         str_append(buf, &pos, max_len, "/");
@@ -1081,22 +1082,40 @@ static void sfx_act_scan_lib(void *ctx) {
         s_api->ui_invalidate();
         if (n > 0u) {
             char msg[40]; uint32_t p = 0u; msg[0] = '\0';
-            str_append(msg, &p, sizeof(msg), "音频库已发现 ");
+            str_append(msg, &p, sizeof(msg), "已扫描到 ");
             str_append_u32(msg, &p, sizeof(msg), n);
-            str_append(msg, &p, sizeof(msg), " 个WAV");
+            str_append(msg, &p, sizeof(msg), " 个音效");
             s_api->ui_toast(msg, 1600u);
         } else {
-            s_api->ui_toast("SFX目录未发现8.3命名WAV", 1800u);
+            s_api->ui_toast("卡内SFX目录没有音效文件", 1800u);
         }
+    }
+}
+
+static void sfx_release_preview_slot(uint32_t pslot) {
+    if (pslot >= SFX_SLOT_COUNT) return;
+    if (s_slot_bind[pslot][0] != '\0' || (s_slot_mask & (1u << pslot))) return;
+    int had_buf = (s_slot_pcm_ptr[pslot] != 0);
+    s_slot_has_custom[pslot] = 0u;
+    sfx_sync_slot_hw(pslot);
+    if (had_buf) {
+        sfx_wait_dma_idle(120u);
+        sfx_pool_free_slot(pslot);
     }
 }
 
 static void sfx_act_apply_lib(void *ctx) {
     (void)ctx;
     uint32_t slot = selected_slot_id();
+    uint32_t pslot = (slot == 26u) ? 25u : 26u;
     if (!s_lib_scanned) (void)sfx_scan_library();
     if (s_lib_sel <= 0 || (uint32_t)s_lib_sel > s_lib_cnt) {
-        /* 恢复当前槽为原厂并清除绑定 */
+        if (!s_slot_has_custom[slot] && s_slot_bind[slot][0] == '\0') {
+            sfx_release_preview_slot(pslot);
+            if (s_api) s_api->ui_toast("当前已是原厂默认", 1300u);
+            return;
+        }
+        /* 恢复当前项目为原厂并清除绑定 */
         int had_buf = (s_slot_pcm_ptr[slot] != 0);
         s_slot_bind[slot][0] = '\0';
         s_slot_mask &= ~(1u << slot);
@@ -1104,40 +1123,43 @@ static void sfx_act_apply_lib(void *ctx) {
         sfx_sync_slot_hw(slot);
         if (had_buf) sfx_wait_dma_idle(120u);
         sfx_pool_free_slot(slot);
+        sfx_release_preview_slot(pslot);
         sfx_persist_slot_bind(slot);
         sfx_persist_now(1);
         if (s_api) {
             s_api->ui_invalidate();
-            s_api->ui_toast("当前槽已恢复原厂并清除绑定", 1500u);
+            s_api->ui_toast("已恢复原厂默认", 1400u);
         }
         return;
     }
 
     const char *fname = s_lib_names[s_lib_sel - 1];
+    if (s_slot_has_custom[slot] && sfx_str_cmp_ci(s_slot_bind[slot], fname) == 0) {
+        sfx_release_preview_slot(pslot);
+        if (s_api) s_api->ui_toast("当前已是该音效", 1300u);
+        return;
+    }
     int rc = sfx_load_named_sd(slot, fname);
     if (rc == 0) {
         sfx_strcpy_lim(s_slot_bind[slot], SFX_LIB_NAME_MAX, fname);
         s_slot_mask |= (1u << slot);
+        s_auto_load = 1; /* 保存后自动开启开机加载 */
+        sfx_release_preview_slot(pslot);
         sfx_persist_slot_bind(slot);
         sfx_persist_now(1);
-        /* 应用成功后自动试听一声 */
-        const volatile S5SoundEntry *tbl = (const volatile S5SoundEntry *)(uintptr_t)VA_SOUND_TABLE;
-        sfx_note_dma_play(tbl[slot].size);
-        audio_play_fn play = (audio_play_fn)(uintptr_t)(VA_AUDIO_PLAY | 1u);
-        play(slot, SFX_PREVIEW_VOL_HIGH);
     }
     if (s_api) {
         s_api->ui_invalidate();
         if (rc == 0)
-            s_api->ui_toast("已绑定并试听当前槽位", 1500u);
+            s_api->ui_toast("已保存并生效", 1400u);
         else if (rc == -6)
-            s_api->ui_toast("WAV超时(单槽最长3.0s)", 1800u);
+            s_api->ui_toast("音频超过3秒无法加载", 1800u);
         else if (rc == -5)
-            s_api->ui_toast("动态内存池空间不足", 1600u);
+            s_api->ui_toast("音效内存空间不足", 1600u);
         else if (rc == -10)
-            s_api->ui_toast("文件不存在，请刷新音频库", 1600u);
+            s_api->ui_toast("未找到音效，请刷新音效库", 1600u);
         else
-            s_api->ui_toast("WAV格式不支持(仅16位PCM)", 1600u);
+            s_api->ui_toast("格式不支持，请用电脑工具箱导入", 1800u);
     }
 }
 
@@ -1147,7 +1169,7 @@ static void sfx_fmt_pool_status(void *ctx, char *buf, uint32_t max_len) {
     if (max_len < 8u) return;
     buf[0] = '\0';
     str_append_u32(buf, &pos, max_len, sfx_custom_count());
-    str_append(buf, &pos, max_len, "槽 ");
+    str_append(buf, &pos, max_len, "项 ");
     str_append_u32(buf, &pos, max_len, (sfx_used_bytes() + 1023u) / 1024u);
     str_append(buf, &pos, max_len, "K");
     if (sfx_has_heap()) {
@@ -1168,18 +1190,13 @@ static void sfx_fmt_slot_state(void *ctx, char *buf, uint32_t max_len) {
     if (max_len < 8u) return;
     buf[0] = '\0';
     if (s_mute_focus && is_focus_beep_slot(slot)) {
-        str_append(buf, &pos, max_len, "已静音(安全)");
+        str_append(buf, &pos, max_len, "已静音");
     } else if (s_slot_has_custom[slot] && s_slot_bind[slot][0] != '\0') {
-        str_append(buf, &pos, max_len, "库:");
         str_append(buf, &pos, max_len, sfx_display_for_name(s_slot_bind[slot]));
     } else if (s_slot_has_custom[slot]) {
-        str_append(buf, &pos, max_len, "自定义 ");
-        str_append_u32(buf, &pos, max_len, (s_slot_pcm_size[slot] + 1023u) / 1024u);
-        str_append(buf, &pos, max_len, "KB");
+        str_append(buf, &pos, max_len, "自定义音效");
     } else {
-        str_append(buf, &pos, max_len, "原厂 ");
-        str_append_u32(buf, &pos, max_len, (s_stock_tbl[slot].size + 1023u) / 1024u);
-        str_append(buf, &pos, max_len, "KB");
+        str_append(buf, &pos, max_len, "原厂默认");
     }
 }
 
@@ -1214,20 +1231,53 @@ static void sfx_act_restore_all(void *ctx) {
     sfx_persist_now(1);
     if (s_api) {
         s_api->ui_invalidate();
-        s_api->ui_toast("已恢复全部28槽原厂提示音", 1600u);
+        s_api->ui_toast("全部声音已恢复原厂", 1600u);
     }
 }
 
-static void sfx_act_preview_cur(void *ctx) {
+static void sfx_act_preview_lib(void *ctx) {
     (void)ctx;
     uint32_t slot = selected_slot_id();
-    const volatile S5SoundEntry *tbl = (const volatile S5SoundEntry *)(uintptr_t)VA_SOUND_TABLE;
-    uint32_t sz = (slot < SFX_SLOT_COUNT) ? tbl[slot].size : 0u;
-    sfx_note_dma_play(sz);
+    if (!s_lib_scanned) (void)sfx_scan_library();
     audio_play_fn play = (audio_play_fn)(uintptr_t)(VA_AUDIO_PLAY | 1u);
-    play(slot, SFX_PREVIEW_VOL_HIGH);
-    if (s_api)
-        s_api->ui_toast("已触发当前槽位试听", 1200u);
+    volatile S5SoundEntry *tbl = (volatile S5SoundEntry *)(uintptr_t)VA_SOUND_TABLE;
+
+    if (s_lib_sel <= 0 || (uint32_t)s_lib_sel > s_lib_cnt) {
+        /* 试听目标项目的原厂默认声音（不改动已保存配置） */
+        if (!s_slot_has_custom[slot] && !(s_mute_focus && is_focus_beep_slot(slot))) {
+            sfx_note_dma_play(tbl[slot].size);
+            play(slot, SFX_PREVIEW_VOL_HIGH);
+        } else {
+            uint32_t pslot = (slot == 26u) ? 25u : 26u;
+            sfx_wait_dma_idle(120u);
+            tbl[pslot] = s_stock_tbl[slot];
+            s_api->dcache_clean((uint32_t)(uintptr_t)&tbl[pslot], sizeof(S5SoundEntry));
+            sfx_note_dma_play(tbl[pslot].size);
+            play(pslot, SFX_PREVIEW_VOL_HIGH);
+        }
+        if (s_api) s_api->ui_toast("正在试听原厂默认", 1200u);
+        return;
+    }
+
+    /* 使用备用声道无损试听备选音效，不污染自定义计数与已保存配置 */
+    uint32_t pslot = (slot == 26u) ? 25u : 26u;
+    int pslot_bound = (s_slot_bind[pslot][0] != '\0' || (s_slot_mask & (1u << pslot)));
+    const char *fname = s_lib_names[s_lib_sel - 1];
+    int rc = sfx_load_named_sd(pslot, fname);
+    if (rc == 0) {
+        if (!pslot_bound)
+            s_slot_has_custom[pslot] = 0u; /* 试听缓存不计入已自定义项 */
+        sfx_note_dma_play(tbl[pslot].size);
+        play(pslot, SFX_PREVIEW_VOL_HIGH);
+        if (s_api) s_api->ui_toast("正在试听备选音效", 1200u);
+    } else if (s_api) {
+        if (rc == -6)
+            s_api->ui_toast("音频超过3秒无法试听", 1600u);
+        else if (rc == -5)
+            s_api->ui_toast("音效内存空间不足", 1600u);
+        else
+            s_api->ui_toast("试听失败，请刷新音效库", 1600u);
+    }
 }
 
 /* ============================================================================
@@ -1267,7 +1317,8 @@ static void sfx_boot_hydrate_cb(void *ctx) {
         if (sfx_load_all_sd_ex(0, 1) > 0)
             loaded++;
     }
-    if (loaded > 0u && s_api && s_api->ui_is_open && s_api->ui_is_open())
+    sfx_sync_lib_sel_to_slot(selected_slot_id());
+    if (s_api && s_api->ui_is_open && s_api->ui_is_open())
         s_api->ui_invalidate();
 }
 
@@ -1300,43 +1351,43 @@ static int sfx_on_register(const S5PluginCtx *ctx) {
     S5UiHandle l1 = s_api->ui_add_l1_tab("提示音", FOURCC_SFX);
     if (l1 < 0) return -10;
 
-    S5UiHandle l2_lib = s_api->ui_add_l2_tab(l1, "音频库绑定");
+    S5UiHandle l2_lib = s_api->ui_add_l2_tab(l1, "音效替换");
     if (l2_lib < 0) return -15;
 
     static const S5UiItemSpec lib_items[6] = {
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 20u, .kind = S5_UI_ENUM,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "目标声音槽位",
+            .label = "目标项目",
             .enum_labels = SLOT_ENUM_LABELS, .enum_count = SFX_SLOT_COUNT,
             .ctx = &s_sel_order, .get_val = sfx_get_i32, .set_val = sfx_set_sel_slot,
         },
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 21u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "当前生效音频",
+            .label = "当前生效",
             .format_val = sfx_fmt_slot_state,
         },
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 22u, .kind = S5_UI_INT,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "选择音频库WAV",
+            .label = "备选音效",
             .int_min = 0, .int_max = (int16_t)SFX_LIB_MAX, .int_step = 1, .int_fast_step = 1,
             .get_val = sfx_get_lib_sel, .set_val = sfx_set_lib_sel, .format_val = sfx_fmt_lib_sel,
         },
         {
+            .plugin_fourcc = FOURCC_SFX, .item_id = 24u, .kind = S5_UI_ACTION,
+            .label = "试听备选",
+            .on_action = sfx_act_preview_lib,
+        },
+        {
             .plugin_fourcc = FOURCC_SFX, .item_id = 23u, .kind = S5_UI_ACTION,
-            .label = "应用到当前槽并试听",
+            .label = "保存生效",
             .on_action = sfx_act_apply_lib,
         },
         {
-            .plugin_fourcc = FOURCC_SFX, .item_id = 24u, .kind = S5_UI_ACTION,
-            .label = "试听当前槽位",
-            .on_action = sfx_act_preview_cur,
-        },
-        {
             .plugin_fourcc = FOURCC_SFX, .item_id = 25u, .kind = S5_UI_ACTION,
-            .label = "刷新SFX音频库",
+            .label = "刷新音效库",
             .on_action = sfx_act_scan_lib,
         },
     };
@@ -1345,36 +1396,36 @@ static int sfx_on_register(const S5PluginCtx *ctx) {
             return -16;
     }
 
-    S5UiHandle l2_global = s_api->ui_add_l2_tab(l1, "对焦与全局");
+    S5UiHandle l2_global = s_api->ui_add_l2_tab(l1, "全局设置");
     if (l2_global < 0) return -11;
 
     static const S5UiItemSpec global_items[5] = {
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 1u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "对焦提示音静音",
+            .label = "对焦音静音",
             .ctx = &s_mute_focus, .get_val = sfx_get_i32, .set_val = sfx_set_mute_focus,
         },
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 2u, .kind = S5_UI_TOGGLE,
             .flags = S5_UI_FLAG_PERSIST | S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "开机加载卡提示音",
+            .label = "开机自动加载",
             .ctx = &s_auto_load, .get_val = sfx_get_i32, .set_val = sfx_set_auto_load,
         },
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 3u, .kind = S5_UI_INFO,
             .flags = S5_UI_FLAG_HIGHLIGHT_ON,
-            .label = "动态内存池",
+            .label = "内存占用",
             .format_val = sfx_fmt_pool_status,
         },
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 4u, .kind = S5_UI_ACTION,
-            .label = "加载全部SD提示音",
+            .label = "重载全部音效",
             .on_action = sfx_act_load_all,
         },
         {
             .plugin_fourcc = FOURCC_SFX, .item_id = 5u, .kind = S5_UI_ACTION,
-            .label = "恢复全部原厂音",
+            .label = "恢复全部原厂",
             .on_action = sfx_act_restore_all,
         },
     };
@@ -1412,7 +1463,7 @@ static int sfx_on_register(const S5PluginCtx *ctx) {
     }
 
     s_api->trace_push('S');
-    s_api->log_str("S5VER1:sfx:2.2.0\n");
+    s_api->log_str("S5VER1:sfx:2.3.0\n");
     return 0;
 }
 

@@ -182,7 +182,7 @@ namespace DeployCleanSD
 
     internal static class UpdateChecker
     {
-        internal const string APP_VERSION_STR = "1.5.0";
+        internal const string APP_VERSION_STR = "1.6.0";
         internal static readonly Version AppVersion = new Version(APP_VERSION_STR);
         internal const string REPO_URL = "https://github.com/kongbai9420/lumix-s5-luminol-tools";
         internal const string RELEASES_PAGE = "https://github.com/kongbai9420/lumix-s5-luminol-tools/releases";
@@ -296,6 +296,58 @@ namespace DeployCleanSD
             foreach (char c in stem)
                 if (!IsFat83Char(c)) return false;
             return true;
+        }
+
+        /// <summary>
+        /// 规范化相机屏幕显示名：将 α/Ⅱ/Ⅲ/全角括号等常见相机型号特殊字符转为安全字符，
+        /// 过滤 Emoji 及字库不支持的生僻符号，并按 UTF-8 ≤ 30 字节安全截断（不切半个汉字）。
+        /// </summary>
+        internal static string SanitizeCameraTitle(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "音效";
+            string s = raw
+                .Replace("α", "A").Replace("Α", "A")
+                .Replace("Ⅰ", "I").Replace("Ⅱ", "II").Replace("Ⅲ", "III").Replace("Ⅳ", "IV").Replace("Ⅴ", "V")
+                .Replace("×", "x").Replace("·", "-").Replace("•", "-").Replace("—", "-").Replace("–", "-").Replace("～", "-").Replace("~", "-")
+                .Replace("【", "[").Replace("】", "]").Replace("「", "[").Replace("」", "]").Replace("『", "[").Replace("』", "]")
+                .Replace("（", "(").Replace("）", ")").Replace("：", ":").Replace("，", ",").Replace("、", "/")
+                .Replace("=", "-").Replace("\r", " ").Replace("\n", " ");
+
+            var sb = new StringBuilder(s.Length);
+            bool prevSpace = false;
+            foreach (char c in s)
+            {
+                if (char.IsSurrogate(c) || char.IsControl(c)) continue;
+                bool okAscii = (c >= 0x20 && c <= 0x7E);
+                bool okCjk = (c >= 0x4E00 && c <= 0x9FFF);
+                if (!okAscii && !okCjk) continue;
+                if (c == ' ')
+                {
+                    if (sb.Length == 0 || prevSpace) continue;
+                    prevSpace = true;
+                }
+                else
+                {
+                    prevSpace = false;
+                }
+                sb.Append(c);
+            }
+
+            string clean = sb.ToString().Trim();
+            if (clean.Length == 0) return "音效";
+
+            // 按 UTF-8 <= 30 字节截断，适配机内 SFX_LIB_TITLE_MAX=32 且不截断多字节汉字
+            char[] chars = clean.ToCharArray();
+            int bytes = 0;
+            int cutLen = 0;
+            for (int i = 0; i < chars.Length; i++)
+            {
+                int cb = Encoding.UTF8.GetByteCount(chars, i, 1);
+                if (bytes + cb > 30) break;
+                bytes += cb;
+                cutLen = i + 1;
+            }
+            return cutLen > 0 ? clean.Substring(0, cutLen).TrimEnd() : "音效";
         }
 
         // 读取任意常见 WAV（8/16/24/32-bit PCM 或 32-bit IEEE Float，单/多声道），统一规范化为 16-bit PCM 单声道（≤ 2.95s）
@@ -625,6 +677,10 @@ namespace DeployCleanSD
         public uint CoreCrc32 { get; set; }
         public Version CoreL1Ver { get; set; }
         public bool HasL1FocusCore { get; set; }
+        public int CoreSeries { get; set; } // 0=未知, 1=S5助手3.0.1~3.2.2, 2=S5助手3.5.0
+        public string CoreSeriesLabel { get; set; }
+        public bool IsUnknownStockCore { get; set; }
+        public long CoreFileSize { get; set; }
 
         public bool CleanSdFileExists { get; set; }
         public bool CleanSdInList { get; set; }
@@ -641,6 +697,12 @@ namespace DeployCleanSD
         public bool SfxInList { get; set; }
         public uint SfxCrc32 { get; set; }
         public Version SfxVer { get; set; }
+
+        public bool Lut512FileExists { get; set; }
+        public bool Lut512BakExists { get; set; }
+        public bool Lut512InList { get; set; }
+        public uint Lut512Crc32 { get; set; }
+        public Version Lut512Ver { get; set; }
 
         public bool IsCompatible { get; set; }
         public bool IsAbiMismatch { get; set; }
@@ -677,7 +739,7 @@ namespace DeployCleanSD
 <Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
         xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
         Title='LUMIX S5 Luminol 增强插件工具箱'
-        Width='780' Height='924'
+        Width='780' Height='1018'
         ResizeMode='CanMinimize'
         WindowStartupLocation='CenterScreen'
         Background='#0E1116'
@@ -1044,7 +1106,7 @@ namespace DeployCleanSD
                 </CheckBox>
 
                 <!-- 选项 4：左侧栏默认焦点优化（可选替换 S5_DK.BIN） -->
-                <CheckBox x:Name='ChkFocusCore' Style='{StaticResource OptionCheckBox}' IsChecked='False'>
+                <CheckBox x:Name='ChkFocusCore' Style='{StaticResource OptionCheckBox}' IsChecked='False' Margin='0,0,0,7'>
                     <DockPanel>
                         <Border x:Name='PillFocusCore' DockPanel.Dock='Right' Background='#232A35' BorderBrush='#364050' BorderThickness='1'
                                 CornerRadius='10' Padding='9,2.5' VerticalAlignment='Center' Margin='10,0,0,0'>
@@ -1055,7 +1117,24 @@ namespace DeployCleanSD
                                 <TextBlock Text='4. 菜单交互优化：打开后先选左侧功能栏' Foreground='#F0F3F7' FontSize='13' FontWeight='Bold'/>
                                 <TextBlock x:Name='TxtSizeCore' Text='  (S5_DK.BIN · 82.9 KB)' Foreground='#F0AD14' FontSize='11.2' VerticalAlignment='Center'/>
                             </StackPanel>
-                            <TextBlock Text='原版进 Luminol 会直接跳进 LUT，切插件得先按左键退出；装此项后默认停在左侧栏直接挑插件。注意：本文件基于 2026-12-13 版 Luminol (ABI v3.1) 编译，若日后更新了新版 Luminol 固件/核心，勾选会用旧核心覆盖掉官方新修复（已自动备份原版 S5_DK.BAK，随时可还原）。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
+                            <TextBlock Text='原版进 Luminol 会直入 LUT，装此项后默认停在左侧栏直接挑插件。已内置双版核心（S5助手 3.0.1~3.2.2 旧版 &amp; S5助手 3.5.0 触摸菜单新版），插卡自动匹配绝不跨版覆盖；若日后升级更高版助手，请先还原原版 S5_DK.BAK。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
+                        </StackPanel>
+                    </DockPanel>
+                </CheckBox>
+
+                <!-- 选项 5：LUT 上限扩容至 512 个（仅适配 S5助手 3.5.0） -->
+                <CheckBox x:Name='ChkLut512' Style='{StaticResource OptionCheckBox}' IsChecked='False'>
+                    <DockPanel>
+                        <Border x:Name='PillLut512' DockPanel.Dock='Right' Background='#232A35' BorderBrush='#364050' BorderThickness='1'
+                                CornerRadius='10' Padding='9,2.5' VerticalAlignment='Center' Margin='10,0,0,0'>
+                            <TextBlock x:Name='TxtPillLut512' Text='未检测' Foreground='#8B95A5' FontSize='11' FontWeight='SemiBold'/>
+                        </Border>
+                        <StackPanel>
+                            <StackPanel Orientation='Horizontal'>
+                                <TextBlock Text='5. LUT 上限扩容至 512 个（仅 S5助手 3.5.0）' Foreground='#F0F3F7' FontSize='13' FontWeight='Bold'/>
+                                <TextBlock x:Name='TxtSizeLut512' Text='  (lut17.s5p · 67.7 KB)' Foreground='#F0AD14' FontSize='11.2' VerticalAlignment='Center'/>
+                            </StackPanel>
+                            <TextBlock Text='原版最多只识别 256 个 LUT（3.5.0 画廊 286 款装不下），装此项后上限翻倍至 512 个，完整保留 3.5.0 格调跟随与双 LUT 叠加（自动备份原版 lut17.bak，随时可一键还原）。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
                         </StackPanel>
                     </DockPanel>
                 </CheckBox>
@@ -1448,9 +1527,10 @@ namespace DeployCleanSD
         private CheckBox _chkMenuKey;
         private CheckBox _chkSfxLib;
         private CheckBox _chkFocusCore;
-        private Border _pillCleanSd, _pillMenuKey, _pillSfxLib, _pillFocusCore;
-        private TextBlock _txtPillCleanSd, _txtPillMenuKey, _txtPillSfxLib, _txtPillFocusCore;
-        private TextBlock _txtSizeCleanSd, _txtSizeMenuKey, _txtSizeSfxLib, _txtSizeCore;
+        private CheckBox _chkLut512;
+        private Border _pillCleanSd, _pillMenuKey, _pillSfxLib, _pillFocusCore, _pillLut512;
+        private TextBlock _txtPillCleanSd, _txtPillMenuKey, _txtPillSfxLib, _txtPillFocusCore, _txtPillLut512;
+        private TextBlock _txtSizeCleanSd, _txtSizeMenuKey, _txtSizeSfxLib, _txtSizeCore, _txtSizeLut512;
         private Button _btnRefresh, _btnOpenDir, _btnOnlineAudio, _btnImportAudio, _btnDeploy, _btnUninstall, _btnCheckUpdate, _btnAbout;
         private RichTextBox _rtbLog;
 
@@ -1465,15 +1545,21 @@ namespace DeployCleanSD
         private byte[] _menuKeyBytes;
         private byte[] _sfxBytes;
         private byte[] _coreBytes;
+        private byte[] _core350Bytes;
+        private byte[] _lut512Bytes;
         private uint _pluginAbiMajor = LuminolAbi.EXPECTED_ABI_MAJOR;
         private uint _cleanSdCrc32;
         private uint _menuKeyCrc32;
         private uint _sfxCrc32;
         private uint _coreL1Crc32;
+        private uint _core350L1Crc32;
+        private uint _lut512Crc32;
         private Version _cleanSdVer;
         private Version _menuKeyVer;
         private Version _sfxVer;
         private Version _coreL1Ver;
+        private Version _core350L1Ver;
+        private Version _lut512Ver;
         private ImageSource _appIcon;
 
         private static ImageSource LoadEmbeddedIcon()
@@ -1541,20 +1627,24 @@ namespace DeployCleanSD
             _chkMenuKey = (CheckBox)_win.FindName("ChkMenuKey");
             _chkSfxLib = (CheckBox)_win.FindName("ChkSfxLib");
             _chkFocusCore = (CheckBox)_win.FindName("ChkFocusCore");
+            _chkLut512 = (CheckBox)_win.FindName("ChkLut512");
 
             _pillCleanSd = (Border)_win.FindName("PillCleanSd");
             _pillMenuKey = (Border)_win.FindName("PillMenuKey");
             _pillSfxLib = (Border)_win.FindName("PillSfxLib");
             _pillFocusCore = (Border)_win.FindName("PillFocusCore");
+            _pillLut512 = (Border)_win.FindName("PillLut512");
             _txtPillCleanSd = (TextBlock)_win.FindName("TxtPillCleanSd");
             _txtPillMenuKey = (TextBlock)_win.FindName("TxtPillMenuKey");
             _txtPillSfxLib = (TextBlock)_win.FindName("TxtPillSfxLib");
             _txtPillFocusCore = (TextBlock)_win.FindName("TxtPillFocusCore");
+            _txtPillLut512 = (TextBlock)_win.FindName("TxtPillLut512");
 
             _txtSizeCleanSd = (TextBlock)_win.FindName("TxtSizeCleanSd");
             _txtSizeMenuKey = (TextBlock)_win.FindName("TxtSizeMenuKey");
             _txtSizeSfxLib = (TextBlock)_win.FindName("TxtSizeSfxLib");
             _txtSizeCore = (TextBlock)_win.FindName("TxtSizeCore");
+            _txtSizeLut512 = (TextBlock)_win.FindName("TxtSizeLut512");
 
             _btnRefresh = (Button)_win.FindName("BtnRefresh");
             _btnOpenDir = (Button)_win.FindName("BtnOpenDir");
@@ -1576,6 +1666,8 @@ namespace DeployCleanSD
             _chkSfxLib.Unchecked += (s, e) => UpdateActionButtons();
             _chkFocusCore.Checked += (s, e) => UpdateActionButtons();
             _chkFocusCore.Unchecked += (s, e) => UpdateActionButtons();
+            _chkLut512.Checked += (s, e) => UpdateActionButtons();
+            _chkLut512.Unchecked += (s, e) => UpdateActionButtons();
 
             _btnRefresh.Click += (s, e) => RefreshDrives(false);
             _btnOpenDir.Click += (s, e) => OpenSelectedDrive();
@@ -1723,12 +1815,29 @@ namespace DeployCleanSD
             }
 
             _coreBytes = LoadAsset("S5_DK.BIN");
+            _core350Bytes = LoadAsset("S5_DK_350.BIN");
             uint coreAbi;
-            if (_coreBytes != null && LuminolAbi.TryReadCoreBytesCrc(_coreBytes, out coreAbi, out _coreL1Crc32))
+            bool ok322 = _coreBytes != null && LuminolAbi.TryReadCoreBytesCrc(_coreBytes, out coreAbi, out _coreL1Crc32);
+            bool ok350 = _core350Bytes != null && LuminolAbi.TryReadCoreBytesCrc(_core350Bytes, out coreAbi, out _core350L1Crc32);
+            if (ok322) _coreL1Ver = LuminolAbi.TryExtractEmbeddedVersion(_coreBytes, "s5dk_l1");
+            if (ok350) _core350L1Ver = LuminolAbi.TryExtractEmbeddedVersion(_core350Bytes, "s5dk350_l1");
+
+            if (ok322 && ok350)
             {
-                _coreL1Ver = LuminolAbi.TryExtractEmbeddedVersion(_coreBytes, "s5dk_l1");
+                _txtSizeCore.Text = string.Format("  (双版自适应: 3.2.2版 {0:F1} KB / 3.5.0版 {1:F1} KB)",
+                    _coreBytes.Length / 1024.0, _core350Bytes.Length / 1024.0);
+                ready++;
+            }
+            else if (ok322)
+            {
                 string vStr = _coreL1Ver != null ? ("v" + _coreL1Ver.ToString(3)) : "未标版本";
-                _txtSizeCore.Text = string.Format("  (S5_DK.BIN · {0} · {1:F1} KB)", vStr, _coreBytes.Length / 1024.0);
+                _txtSizeCore.Text = string.Format("  (S5_DK.BIN · 3.2.2版 {0} · {1:F1} KB)", vStr, _coreBytes.Length / 1024.0);
+                ready++;
+            }
+            else if (ok350)
+            {
+                string vStr = _core350L1Ver != null ? ("v" + _core350L1Ver.ToString(3)) : "未标版本";
+                _txtSizeCore.Text = string.Format("  (S5_DK.BIN · 3.5.0版 {0} · {1:F1} KB)", vStr, _core350Bytes.Length / 1024.0);
                 ready++;
             }
             else
@@ -1738,24 +1847,39 @@ namespace DeployCleanSD
                 _txtSizeCore.Text = "  (未找到 S5_DK.BIN)";
             }
 
-            _txtPluginBadge.Text = string.Format("ABI v{0} · {1}/4 模块就绪", _pluginAbiMajor, ready);
-            if (ready == 4)
+            _lut512Bytes = LoadAsset("lut17_512.s5p");
+            if (_lut512Bytes != null && LuminolAbi.TryReadPluginHeader(_lut512Bytes, out abi, out _lut512Crc32))
+            {
+                _lut512Ver = LuminolAbi.TryExtractEmbeddedVersion(_lut512Bytes, "lut512");
+                string vStr = _lut512Ver != null ? ("v" + _lut512Ver.ToString(3)) : "v1.0.0";
+                _txtSizeLut512.Text = string.Format("  (lut17.s5p · 3.5.0扩容版 {0} · {1:F1} KB)", vStr, _lut512Bytes.Length / 1024.0);
+                ready++;
+            }
+            else
+            {
+                _chkLut512.IsChecked = false;
+                _chkLut512.IsEnabled = false;
+                _txtSizeLut512.Text = "  (未找到 lut17_512.s5p)";
+            }
+
+            _txtPluginBadge.Text = string.Format("ABI v{0} · {1}/5 模块就绪", _pluginAbiMajor, ready);
+            if (ready == 5)
             {
                 _pluginBadgeBorder.Background = AppBrushes.GreenBg;
                 _pluginBadgeBorder.BorderBrush = AppBrushes.GreenBorder;
                 _txtPluginBadge.Foreground = AppBrushes.Green;
-                AppendLog("就绪", string.Format("已加载全部 4 模块（cleansd v{0} / menukey v{1} / sfx v{2} / L1核心 v{3}）。",
+                AppendLog("就绪", string.Format("已加载全部 5 模块（通用插件 cleansd v{0} / menukey v{1} / sfx v{2}；双版 L1 核心；3.5.0 LUT512 v{3}）。",
                     _cleanSdVer != null ? _cleanSdVer.ToString(3) : "?",
                     _menuKeyVer != null ? _menuKeyVer.ToString(3) : "?",
                     _sfxVer != null ? _sfxVer.ToString(3) : "?",
-                    _coreL1Ver != null ? _coreL1Ver.ToString(3) : "?"), AppBrushes.Green);
+                    _lut512Ver != null ? _lut512Ver.ToString(3) : "?"), AppBrushes.Green);
             }
             else
             {
                 _pluginBadgeBorder.Background = AppBrushes.AmberBg;
                 _pluginBadgeBorder.BorderBrush = AppBrushes.AmberBorder;
                 _txtPluginBadge.Foreground = AppBrushes.Amber;
-                AppendLog("提示", string.Format("当前加载了 {0}/4 个可用模块。", ready), AppBrushes.Amber);
+                AppendLog("提示", string.Format("当前加载了 {0}/5 个可用模块。", ready), AppBrushes.Amber);
             }
         }
 
@@ -1789,7 +1913,44 @@ namespace DeployCleanSD
                     uint coreAbi, coreCrc;
                     string coreDetail;
                     bool coreValid = LuminolAbi.TryReadCoreHeader(s5dkPath, out coreAbi, out coreCrc, out coreDetail);
-                    Version coreL1Ver = coreValid ? LuminolAbi.TryExtractFileVersion(s5dkPath, "s5dk_l1") : null;
+                    long coreFileLen = hasS5Dk ? new FileInfo(s5dkPath).Length : 0L;
+                    Version coreL1Ver350 = coreValid ? LuminolAbi.TryExtractFileVersion(s5dkPath, "s5dk350_l1") : null;
+                    Version coreL1Ver322 = coreValid ? LuminolAbi.TryExtractFileVersion(s5dkPath, "s5dk_l1") : null;
+                    Version coreL1Ver = coreL1Ver350 ?? coreL1Ver322;
+
+                    bool hasL1Core = coreValid && (
+                        (coreL1Ver != null) ||
+                        (_coreL1Crc32 != 0u && coreCrc == _coreL1Crc32) ||
+                        (_core350L1Crc32 != 0u && coreCrc == _core350L1Crc32));
+                    bool isKnownStock322 = coreValid && coreCrc == 0xCCD1D05Fu;
+                    bool isKnownStock350 = coreValid && coreCrc == 0xAFEE8C70u;
+                    bool isUnknownStockCore = coreValid && !hasL1Core && !isKnownStock322 && !isKnownStock350;
+
+                    int coreSeries = 0;
+                    string coreSeriesLabel = "未知版本核心";
+                    if (coreValid)
+                    {
+                        if (coreL1Ver350 != null || isKnownStock350)
+                        {
+                            coreSeries = 2;
+                            coreSeriesLabel = "S5助手 3.5.0 核心（含触摸菜单）";
+                        }
+                        else if (coreL1Ver322 != null || isKnownStock322)
+                        {
+                            coreSeries = 1;
+                            coreSeriesLabel = "S5助手 3.0.1~3.2.2 核心";
+                        }
+                        else if (coreFileLen >= 92000L)
+                        {
+                            coreSeries = 2;
+                            coreSeriesLabel = "未知/更新版 Luminol 核心（≥92 KB）";
+                        }
+                        else
+                        {
+                            coreSeries = 1;
+                            coreSeriesLabel = "未知/自定义 Luminol 核心（<92 KB）";
+                        }
+                    }
 
                     string cleanSdPath = Path.Combine(modsDir, "cleansd.s5p");
                     bool cleanFile = File.Exists(cleanSdPath);
@@ -1813,7 +1974,14 @@ namespace DeployCleanSD
                     if (sfxFile) LuminolAbi.TryReadPluginFileHeader(sfxPath, out sfxAbi, out sfxCrc);
                     Version sfxVer = sfxFile ? LuminolAbi.TryExtractFileVersion(sfxPath, "sfx") : null;
 
-                    bool hasL1Core = coreValid && ((coreL1Ver != null) || (_coreL1Crc32 != 0u && coreCrc == _coreL1Crc32));
+                    string lutPath = Path.Combine(modsDir, "lut17.s5p");
+                    bool lutFile = File.Exists(lutPath);
+                    bool lutBak = File.Exists(Path.Combine(modsDir, "lut17.bak"));
+                    bool lutInList = ListContains(listTxt, "lut17.s5p");
+                    uint lutAbi, lutCrc = 0u;
+                    if (lutFile) LuminolAbi.TryReadPluginFileHeader(lutPath, out lutAbi, out lutCrc);
+                    Version lut512Ver = lutFile ? LuminolAbi.TryExtractFileVersion(lutPath, "lut512") : null;
+
                     bool compat = hasS5Dk && coreValid && coreAbi == _pluginAbiMajor;
                     bool mismatch = hasS5Dk && (!coreValid || coreAbi != _pluginAbiMajor);
 
@@ -1834,7 +2002,8 @@ namespace DeployCleanSD
                         int installedCnt = ((cleanFile && cleanInList) ? 1 : 0) +
                                            ((mkeyFile && mkeyInList) ? 1 : 0) +
                                            ((sfxFile && sfxInList && sfxVer != null) ? 1 : 0) +
-                                           (hasL1Core ? 1 : 0);
+                                           (hasL1Core ? 1 : 0) +
+                                           ((lutFile && lutInList && lut512Ver != null) ? 1 : 0);
                         pillText = installedCnt > 0 ? string.Format("兼容 · 已装 {0} 项", installedCnt) : "兼容 · 待部署";
                         pillBg = installedCnt > 0 ? AppBrushes.GreenBg : AppBrushes.AmberBg;
                         pillBorder = installedCnt > 0 ? AppBrushes.GreenBorder : AppBrushes.AmberBorder;
@@ -1848,7 +2017,9 @@ namespace DeployCleanSD
                         drvBg = AppBrushes.NeutralBg; drvFg = AppBrushes.TextPrimary; detailFg = AppBrushes.TextMuted;
                     }
 
-                    string coreLine = coreDetail;
+                    string coreLine = coreValid
+                        ? string.Format("{0} · ABI v{1} · {2:F1} KB", coreSeriesLabel, coreAbi, coreFileLen / 1024.0)
+                        : coreDetail;
                     if (hasL1Core)
                     {
                         coreLine += coreL1Ver != null
@@ -1868,9 +2039,12 @@ namespace DeployCleanSD
                         HasS5Dk = hasS5Dk, HasS5DkBak = hasS5DkBak,
                         CoreHeaderValid = coreValid, CoreAbiMajor = coreAbi, CoreCrc32 = coreCrc,
                         CoreL1Ver = coreL1Ver, HasL1FocusCore = hasL1Core,
+                        CoreSeries = coreSeries, CoreSeriesLabel = coreSeriesLabel,
+                        IsUnknownStockCore = isUnknownStockCore, CoreFileSize = coreFileLen,
                         CleanSdFileExists = cleanFile, CleanSdInList = cleanInList, CleanSdCrc32 = cleanCrc, CleanSdVer = cleanVer,
                         MenuKeyFileExists = mkeyFile, MenuKeyInList = mkeyInList, MenuKeyCrc32 = mkeyCrc, MenuKeyVer = mkeyVer,
                         SfxFileExists = sfxFile, SfxBakExists = sfxBak, SfxInList = sfxInList, SfxCrc32 = sfxCrc, SfxVer = sfxVer,
+                        Lut512FileExists = lutFile, Lut512BakExists = lutBak, Lut512InList = lutInList, Lut512Crc32 = lutCrc, Lut512Ver = lut512Ver,
                         IsCompatible = compat, IsAbiMismatch = mismatch
                     });
                 }
@@ -1966,6 +2140,7 @@ namespace DeployCleanSD
                 SetPill(_pillMenuKey, _txtPillMenuKey, "待插卡", AppBrushes.NeutralBg, AppBrushes.NeutralBorder, AppBrushes.TextMuted);
                 SetPill(_pillSfxLib, _txtPillSfxLib, "待插卡", AppBrushes.NeutralBg, AppBrushes.NeutralBorder, AppBrushes.TextMuted);
                 SetPill(_pillFocusCore, _txtPillFocusCore, "待插卡", AppBrushes.NeutralBg, AppBrushes.NeutralBorder, AppBrushes.TextMuted);
+                SetPill(_pillLut512, _txtPillLut512, "待插卡", AppBrushes.NeutralBg, AppBrushes.NeutralBorder, AppBrushes.TextMuted);
                 _btnOpenDir.IsEnabled = false;
                 _btnImportAudio.IsEnabled = false;
                 UpdateActionButtons();
@@ -1987,29 +2162,71 @@ namespace DeployCleanSD
                 entry.SfxFileExists, entry.SfxInList, entry.SfxVer, entry.SfxCrc32,
                 _sfxVer, _sfxCrc32);
 
+            Version targetL1Ver = (entry.CoreSeries == 2 && _core350Bytes != null) ? _core350L1Ver : _coreL1Ver;
+            if (entry.CoreSeries == 2 && _core350Bytes != null)
+            {
+                _txtSizeCore.Text = string.Format("  (已自动匹配 3.5.0 触摸版 · v{0} · {1:F1} KB)",
+                    _core350L1Ver != null ? _core350L1Ver.ToString(3) : "1.0.0", _core350Bytes.Length / 1024.0);
+            }
+            else if (entry.CoreSeries == 1 && _coreBytes != null)
+            {
+                _txtSizeCore.Text = string.Format("  (已自动匹配 3.2.2 旧版 · v{0} · {1:F1} KB)",
+                    _coreL1Ver != null ? _coreL1Ver.ToString(3) : "1.0.0", _coreBytes.Length / 1024.0);
+            }
+
             if (entry.HasL1FocusCore)
             {
-                if (entry.CoreL1Ver != null && _coreL1Ver != null && entry.CoreL1Ver.CompareTo(_coreL1Ver) < 0)
+                if (entry.CoreL1Ver != null && targetL1Ver != null && entry.CoreL1Ver.CompareTo(targetL1Ver) < 0)
                 {
                     SetPill(_pillFocusCore, _txtPillFocusCore,
-                        string.Format("可升级 v{0} → v{1}", entry.CoreL1Ver.ToString(3), _coreL1Ver.ToString(3)),
+                        string.Format("可升级 v{0} → v{1}", entry.CoreL1Ver.ToString(3), targetL1Ver.ToString(3)),
                         AppBrushes.AmberBg, AppBrushes.AmberBorder, AppBrushes.Amber);
                 }
                 else
                 {
-                    string v = entry.CoreL1Ver != null ? (" v" + entry.CoreL1Ver.ToString(3)) : "";
+                    string tag = entry.CoreSeries == 2 ? "3.5.0版 " : "3.2.2版 ";
+                    string v = entry.CoreL1Ver != null ? ("v" + entry.CoreL1Ver.ToString(3)) : "";
                     SetPill(_pillFocusCore, _txtPillFocusCore,
-                        (entry.HasS5DkBak ? "已是最新" : "已应用") + v,
+                        tag + (entry.HasS5DkBak ? "已是最新 " : "已应用 ") + v,
                         AppBrushes.GreenBg, AppBrushes.GreenBorder, AppBrushes.Green);
                 }
             }
             else if (entry.HasS5Dk)
             {
-                SetPill(_pillFocusCore, _txtPillFocusCore, "原版核心", AppBrushes.AmberBg, AppBrushes.AmberBorder, AppBrushes.Amber);
+                if (entry.IsUnknownStockCore)
+                {
+                    SetPill(_pillFocusCore, _txtPillFocusCore, "未知原版(慎用)", AppBrushes.RedBg, AppBrushes.RedBorder, AppBrushes.Red);
+                }
+                else
+                {
+                    SetPill(_pillFocusCore, _txtPillFocusCore,
+                        entry.CoreSeries == 2 ? "3.5.0 原版" : "3.2.2 原版",
+                        AppBrushes.AmberBg, AppBrushes.AmberBorder, AppBrushes.Amber);
+                }
             }
             else
             {
                 SetPill(_pillFocusCore, _txtPillFocusCore, "无核心", AppBrushes.NeutralBg, AppBrushes.NeutralBorder, AppBrushes.TextMuted);
+            }
+
+            if (entry.Lut512Ver != null)
+            {
+                UpdatePluginVersionPill(_pillLut512, _txtPillLut512,
+                    entry.Lut512FileExists, entry.Lut512InList, entry.Lut512Ver, entry.Lut512Crc32,
+                    _lut512Ver, _lut512Crc32);
+            }
+            else if (entry.Lut512FileExists)
+            {
+                if (entry.Lut512Crc32 == 0x3391C700u)
+                    SetPill(_pillLut512, _txtPillLut512, "3.5.0 原版(256)", AppBrushes.AmberBg, AppBrushes.AmberBorder, AppBrushes.Amber);
+                else if (entry.CoreSeries == 1)
+                    SetPill(_pillLut512, _txtPillLut512, "3.2.2 不可用", AppBrushes.RedBg, AppBrushes.RedBorder, AppBrushes.Red);
+                else
+                    SetPill(_pillLut512, _txtPillLut512, "其他版(慎用)", AppBrushes.RedBg, AppBrushes.RedBorder, AppBrushes.Red);
+            }
+            else
+            {
+                SetPill(_pillLut512, _txtPillLut512, "未安装", AppBrushes.NeutralBg, AppBrushes.NeutralBorder, AppBrushes.TextMuted);
             }
 
             if (entry.IsAbiMismatch)
@@ -2020,7 +2237,8 @@ namespace DeployCleanSD
             }
             else if (entry.IsCompatible)
             {
-                _txtCardStatus.Text = string.Format("版本兼容（Luminol ABI v{0}）：在下方自由勾选所需模块即可一键部署或卸载/还原。", _pluginAbiMajor);
+                _txtCardStatus.Text = string.Format("已识别：{0}（ABI v{1}）— 模块 1~3 通用适配，模块 4 自动匹配对应版本核心。",
+                    entry.CoreSeriesLabel, _pluginAbiMajor);
                 _txtCardStatus.Foreground = AppBrushes.Green;
             }
             else
@@ -2039,6 +2257,7 @@ namespace DeployCleanSD
             if (_chkMenuKey.IsChecked == true) n++;
             if (_chkSfxLib.IsChecked == true) n++;
             if (_chkFocusCore.IsChecked == true) n++;
+            if (_chkLut512.IsChecked == true) n++;
             return n;
         }
 
@@ -2056,6 +2275,26 @@ namespace DeployCleanSD
 
             _btnDeploy.IsEnabled = true;
             _btnUninstall.IsEnabled = true;
+            if (entry.Lut512Ver != null)
+            {
+                UpdatePluginVersionPill(_pillLut512, _txtPillLut512,
+                    entry.Lut512FileExists, entry.Lut512InList, entry.Lut512Ver, entry.Lut512Crc32,
+                    _lut512Ver, _lut512Crc32);
+            }
+            else if (entry.Lut512FileExists)
+            {
+                if (entry.Lut512Crc32 == 0x3391C700u)
+                    SetPill(_pillLut512, _txtPillLut512, "3.5.0 原版(256)", AppBrushes.AmberBg, AppBrushes.AmberBorder, AppBrushes.Amber);
+                else if (entry.CoreSeries == 1)
+                    SetPill(_pillLut512, _txtPillLut512, "3.2.2 不可用", AppBrushes.RedBg, AppBrushes.RedBorder, AppBrushes.Red);
+                else
+                    SetPill(_pillLut512, _txtPillLut512, "其他版(慎用)", AppBrushes.RedBg, AppBrushes.RedBorder, AppBrushes.Red);
+            }
+            else
+            {
+                SetPill(_pillLut512, _txtPillLut512, "未安装", AppBrushes.NeutralBg, AppBrushes.NeutralBorder, AppBrushes.TextMuted);
+            }
+
             if (entry.IsAbiMismatch)
                 _btnDeploy.Content = string.Format("版本不兼容 · 强制安装（{0} 项）到 {1}", cnt, entry.RootPath);
             else
@@ -2293,7 +2532,7 @@ namespace DeployCleanSD
                                 continue;
                             }
 
-                            string title = (item.Title ?? "音效").Replace("=", "-").Replace("\r", "").Replace("\n", "").Trim();
+                            string title = WavImporter.SanitizeCameraTitle(item.Title);
                             string shortName = null;
                             foreach (var kv in nameMap)
                             {
@@ -2348,7 +2587,7 @@ namespace DeployCleanSD
                         if (summary.Count > 12) preview += string.Format("\n... 以及其余 {0} 个", summary.Count - 12);
                         MessageBox.Show(
                             dlg,
-                            string.Format("导入完成：成功 {0} 个，失败 {1} 个。\n\n{2}\n\n插卡开机进入 Luminol → 提示音 → 音频库绑定，点「刷新SFX音频库」即可看到中文名！",
+                            string.Format("导入完成：成功 {0} 个，失败 {1} 个。\n\n{2}\n\n插卡开机进入 Luminol → 提示音 → 音效替换，直接选择「目标项目」与「备选音效」试听并保存生效！",
                                 okCnt, failCnt, preview),
                             "在线音效导入完成",
                             MessageBoxButton.OK, okCnt > 0 ? MessageBoxImage.Information : MessageBoxImage.Warning);
@@ -2405,7 +2644,7 @@ namespace DeployCleanSD
                 string origFile = Path.GetFileName(srcPath);
                 string origStem = Path.GetFileNameWithoutExtension(srcPath).Trim();
                 if (string.IsNullOrEmpty(origStem)) origStem = "AUDIO";
-                string displayTitle = origStem.Replace("=", "-").Replace("\r", "").Replace("\n", "");
+                string displayTitle = WavImporter.SanitizeCameraTitle(origStem);
 
                 bool trimmed;
                 string err;
@@ -2495,7 +2734,7 @@ namespace DeployCleanSD
                 _win,
                 string.Format(
                     "批量导入完成：成功 {0} 个，失败 {1} 个。\n\n{2}\n\n" +
-                    "插卡开机后，进入 Luminol → 提示音 → 音频库绑定，点「刷新SFX音频库」即可看到中文名称！",
+                    "插卡开机后，进入 Luminol → 提示音 → 音效替换，直接选择「目标项目」与「备选音效」试听并保存生效！",
                     okCnt, failCnt, previewText),
                 "音频批量导入结果",
                 MessageBoxButton.OK,
@@ -2519,7 +2758,8 @@ namespace DeployCleanSD
                 "  • cleansd.s5p — 安全清卡插件 v{1}（{2:N0} 字节）\n" +
                 "  • menukey.s5p — Luminol 菜单快捷键插件 v{3}（{4:N0} 字节）\n" +
                 "  • sfx.s5p — 增强版音频库提示音插件 v{5}（{6:N0} 字节）\n" +
-                "  • S5_DK.BIN — 左侧栏默认焦点优化核心 v{7}（{8:N0} 字节）",
+                "  • S5_DK.BIN (3.2.2 版) — 适配 S5助手 3.0.1~3.2.2（v{7} · {8:N0} 字节）\n" +
+                "  • S5_DK.BIN (3.5.0 版) — 适配 S5助手 3.5.0 触摸菜单/插件管理（v{9} · {10:N0} 字节）",
                 _pluginAbiMajor,
                 _cleanSdVer != null ? _cleanSdVer.ToString(3) : "?",
                 _cleanSdBytes != null ? _cleanSdBytes.Length : 0,
@@ -2528,7 +2768,9 @@ namespace DeployCleanSD
                 _sfxVer != null ? _sfxVer.ToString(3) : "?",
                 _sfxBytes != null ? _sfxBytes.Length : 0,
                 _coreL1Ver != null ? _coreL1Ver.ToString(3) : "?",
-                _coreBytes != null ? _coreBytes.Length : 0);
+                _coreBytes != null ? _coreBytes.Length : 0,
+                _core350L1Ver != null ? _core350L1Ver.ToString(3) : "?",
+                _core350Bytes != null ? _core350Bytes.Length : 0);
 
             var btnAuthorGh = (Button)about.FindName("BtnOpenAuthorGitHub");
             btnAuthorGh.Click += (s, e) => { try { Process.Start(UpdateChecker.REPO_URL); } catch { } };
@@ -2790,11 +3032,38 @@ namespace DeployCleanSD
             var entry = GetValidatedDrive();
             if (entry == null) return;
 
+            bool use350Core = (entry.CoreSeries == 2 && _core350Bytes != null) || (_coreBytes == null && _core350Bytes != null);
+            byte[] selectedCoreBytes = use350Core ? _core350Bytes : _coreBytes;
+            string selectedCoreDesc = use350Core
+                ? "S5助手 3.5.0 专用版（含触摸菜单与机内插件管理 · 95.8 KB）"
+                : "S5助手 3.0.1~3.2.2 专用版（Luminol 2026-12-13 · 84.9 KB）";
+
             bool doClean = _chkCleanSd.IsChecked == true && _cleanSdBytes != null;
             bool doKey = _chkMenuKey.IsChecked == true && _menuKeyBytes != null;
             bool doSfx = _chkSfxLib.IsChecked == true && _sfxBytes != null;
-            bool doCore = _chkFocusCore.IsChecked == true && _coreBytes != null;
-            if (!doClean && !doKey && !doSfx && !doCore) return;
+            bool doCore = _chkFocusCore.IsChecked == true && selectedCoreBytes != null;
+            bool doLut512 = _chkLut512.IsChecked == true && _lut512Bytes != null;
+            if (!doClean && !doKey && !doSfx && !doCore && !doLut512) return;
+
+            if (entry.Lut512Ver != null)
+            {
+                UpdatePluginVersionPill(_pillLut512, _txtPillLut512,
+                    entry.Lut512FileExists, entry.Lut512InList, entry.Lut512Ver, entry.Lut512Crc32,
+                    _lut512Ver, _lut512Crc32);
+            }
+            else if (entry.Lut512FileExists)
+            {
+                if (entry.Lut512Crc32 == 0x3391C700u)
+                    SetPill(_pillLut512, _txtPillLut512, "3.5.0 原版(256)", AppBrushes.AmberBg, AppBrushes.AmberBorder, AppBrushes.Amber);
+                else if (entry.CoreSeries == 1)
+                    SetPill(_pillLut512, _txtPillLut512, "3.2.2 不可用", AppBrushes.RedBg, AppBrushes.RedBorder, AppBrushes.Red);
+                else
+                    SetPill(_pillLut512, _txtPillLut512, "其他版(慎用)", AppBrushes.RedBg, AppBrushes.RedBorder, AppBrushes.Red);
+            }
+            else
+            {
+                SetPill(_pillLut512, _txtPillLut512, "未安装", AppBrushes.NeutralBg, AppBrushes.NeutralBorder, AppBrushes.TextMuted);
+            }
 
             if (entry.IsAbiMismatch)
             {
@@ -2823,14 +3092,64 @@ namespace DeployCleanSD
 
             if (doCore)
             {
-                var cwarn = MessageBox.Show(
-                    _win,
-                    "你勾选了「3. 左侧栏默认焦点优化」，将会替换 SD 卡根目录的 S5_DK.BIN。\n" +
-                    "（仅修改 SD 卡核心文件，不刷机身；原版将自动备份为 S5_DK.BAK，可随时点「卸载 / 还原已选项」恢复）\n\n" +
-                    "确认执行吗？",
-                    "确认替换 S5_DK.BIN",
-                    MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.Yes);
-                if (cwarn != MessageBoxResult.Yes) { AppendLog("取消", "用户取消替换 S5_DK.BIN。", AppBrushes.Amber); return; }
+                if (entry.IsUnknownStockCore)
+                {
+                    var uwarn = MessageBox.Show(
+                        _win,
+                        string.Format(
+                            "【检测到未知或更新版 S5_DK.BIN 强警告】\n\n" +
+                            "当前 SD 卡核心：CRC32 = 0x{0:X8}（{1:F1} KB）\n" +
+                            "本工具模块 4 仅针对以下两个已知原版精确适配：\n" +
+                            "  • S5助手 3.0.1~3.2.2 原版（CRC32: 0xCCD1D05F）\n" +
+                            "  • S5助手 3.5.0 原版（CRC32: 0xAFEE8C70）\n\n" +
+                            "你的 SD 卡可能已升级到更高版本的 S5助手或新版 Luminol！\n" +
+                            "强行替换 S5_DK.BIN 可能会覆盖掉新版官方功能或修复。\n" +
+                            "（建议取消勾选第 4 项，仅安装通用的 1~3 号插件即可）\n\n" +
+                            "确定仍要按最接近版本「{2}」强行替换吗？\n（原版将自动备份为 S5_DK.BAK）",
+                            entry.CoreCrc32, entry.CoreFileSize / 1024.0, selectedCoreDesc),
+                        "未知/更新版核心警告",
+                        MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+                    if (uwarn != MessageBoxResult.Yes) { AppendLog("取消", "检测到未知/更新版 S5_DK.BIN，用户取消替换。", AppBrushes.Amber); return; }
+                }
+                else
+                {
+                    var cwarn = MessageBox.Show(
+                        _win,
+                        string.Format(
+                            "你勾选了「4. 菜单交互优化（S5_DK.BIN）」，将会替换 SD 卡根目录核心文件：\n\n" +
+                            "• 当前卡识别版本：{0}\n" +
+                            "• 自动匹配刷入版本：{1}\n\n" +
+                            "（仅修改 SD 卡核心文件，不刷机身；当前原版将自动备份为 S5_DK.BAK，可随时点「卸载 / 还原勾选项」恢复）\n\n" +
+                            "确认执行吗？",
+                            string.IsNullOrEmpty(entry.CoreSeriesLabel) ? "未检测到核心" : entry.CoreSeriesLabel,
+                            selectedCoreDesc),
+                        "确认替换 S5_DK.BIN（双版自动匹配）",
+                        MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.Yes);
+                    if (cwarn != MessageBoxResult.Yes) { AppendLog("取消", "用户取消替换 S5_DK.BIN。", AppBrushes.Amber); return; }
+                }
+            }
+
+            if (doLut512)
+            {
+                bool lutUnknownOrOld = (entry.CoreSeries == 1) ||
+                    (entry.Lut512FileExists && entry.Lut512Ver == null && entry.Lut512Crc32 != 0x3391C700u);
+                if (lutUnknownOrOld)
+                {
+                    var lwarn = MessageBox.Show(
+                        _win,
+                        string.Format(
+                            "【LUT 512 扩容版版本不匹配警告】\n\n" +
+                            "模块 5（lut17.s5p 512上限版）仅基于 S5助手 3.5.0（原版 CRC32: 0x3391C700）编译！\n" +
+                            "• 当前卡核心：{0}\n" +
+                            "• 当前卡 lut17.s5p CRC32：0x{1:X8}\n\n" +
+                            "强行刷入到 3.2.2 旧卡或更高版本 S5助手卡上可能导致 LUT 异常或覆盖新功能。\n" +
+                            "确定仍要继续吗？（原版将自动备份为 MODS\\lut17.bak）",
+                            string.IsNullOrEmpty(entry.CoreSeriesLabel) ? "未知" : entry.CoreSeriesLabel,
+                            entry.Lut512Crc32),
+                        "LUT 512 扩容版兼容性警告",
+                        MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No);
+                    if (lwarn != MessageBoxResult.Yes) { AppendLog("取消", "检测到 LUT 版本不匹配，用户取消替换 lut17.s5p。", AppBrushes.Amber); return; }
+                }
             }
 
             try
@@ -2839,7 +3158,7 @@ namespace DeployCleanSD
                 string listTxt = Path.Combine(modsDir, "LIST.TXT");
                 var doneItems = new List<string>();
 
-                if (doClean || doKey || doSfx) Directory.CreateDirectory(modsDir);
+                if (doClean || doKey || doSfx || doLut512) Directory.CreateDirectory(modsDir);
 
                 if (doClean)
                 {
@@ -2872,21 +3191,37 @@ namespace DeployCleanSD
                     AppendLog("OK", "已写入增强版音频库提示音插件：" + dst, AppBrushes.Green);
                     AddToListTxt(listTxt, "sfx.s5p");
                     Directory.CreateDirectory(Path.Combine(entry.RootPath, "SFX"));
-                    doneItems.Add("• 增强版音频库提示音插件（sfx.s5p v2.0.0）");
+                    doneItems.Add(string.Format("• 自定义音效插件（sfx.s5p v{0}）", _sfxVer != null ? _sfxVer.ToString(3) : "2.3.0"));
                 }
 
                 if (doCore)
                 {
                     string s5dk = Path.Combine(entry.RootPath, "S5_DK.BIN");
                     string s5bak = Path.Combine(entry.RootPath, "S5_DK.BAK");
-                    if (File.Exists(s5dk) && !File.Exists(s5bak) && !entry.HasL1FocusCore)
+                    if (File.Exists(s5dk) && !entry.HasL1FocusCore)
                     {
-                        File.Copy(s5dk, s5bak, false);
-                        AppendLog("备份", "已备份原版核心到：" + s5bak, AppBrushes.Amber);
+                        File.Copy(s5dk, s5bak, true);
+                        AppendLog("备份", "已备份当前原版核心到：" + s5bak, AppBrushes.Amber);
                     }
-                    File.WriteAllBytes(s5dk, _coreBytes);
-                    AppendLog("OK", "已写入左侧栏默认焦点优化版核心：" + s5dk, AppBrushes.Green);
-                    doneItems.Add("• 左侧栏默认焦点优化核心（S5_DK.BIN）");
+                    File.WriteAllBytes(s5dk, selectedCoreBytes);
+                    AppendLog("OK", "已写入 " + selectedCoreDesc + "：" + s5dk, AppBrushes.Green);
+                    doneItems.Add("• 菜单交互优化核心：" + selectedCoreDesc);
+                }
+
+                if (doLut512)
+                {
+                    string dst = Path.Combine(modsDir, "lut17.s5p");
+                    string bak = Path.Combine(modsDir, "lut17.bak");
+                    if (File.Exists(dst) && entry.Lut512Ver == null)
+                    {
+                        File.Copy(dst, bak, true);
+                        AppendLog("备份", "已备份原版 lut17.s5p 到：" + bak, AppBrushes.Amber);
+                    }
+                    File.WriteAllBytes(dst, _lut512Bytes);
+                    AppendLog("OK", "已写入 512 上限扩容版 LUT 插件：" + dst, AppBrushes.Green);
+                    AddToListTxt(listTxt, "lut17.s5p");
+                    doneItems.Add(string.Format("• LUT 512 扩容版插件（lut17.s5p v{0}，适配 S5助手 3.5.0）",
+                        _lut512Ver != null ? _lut512Ver.ToString(3) : "1.0.0"));
                 }
 
                 RefreshDrives(false);
@@ -2915,13 +3250,15 @@ namespace DeployCleanSD
             bool doKey = _chkMenuKey.IsChecked == true;
             bool doSfx = _chkSfxLib.IsChecked == true;
             bool doCore = _chkFocusCore.IsChecked == true;
-            if (!doClean && !doKey && !doSfx && !doCore) return;
+            bool doLut512 = _chkLut512.IsChecked == true;
+            if (!doClean && !doKey && !doSfx && !doCore && !doLut512) return;
 
             var actions = new List<string>();
             if (doClean) actions.Add("• 卸载安全清卡插件（cleansd.s5p）");
             if (doKey) actions.Add("• 卸载菜单快捷键插件（menukey.s5p）");
             if (doSfx) actions.Add(entry.SfxBakExists ? "• 从 sfx.bak 还原原版 sfx.s5p" : "• 卸载增强版提示音插件（sfx.s5p）");
             if (doCore) actions.Add("• 从 S5_DK.BAK 还原原版 S5_DK.BIN");
+            if (doLut512) actions.Add("• 从 MODS\\lut17.bak 还原原版 lut17.s5p（256 上限）");
 
             var confirm = MessageBox.Show(
                 _win,
@@ -2977,6 +3314,21 @@ namespace DeployCleanSD
                     else
                     {
                         AppendLog("跳过", "未找到 S5_DK.BAK 备份文件，无法自动还原核心。", AppBrushes.Amber);
+                    }
+                }
+
+                if (doLut512)
+                {
+                    string p = Path.Combine(modsDir, "lut17.s5p");
+                    string bak = Path.Combine(modsDir, "lut17.bak");
+                    if (File.Exists(bak))
+                    {
+                        File.Copy(bak, p, true);
+                        AppendLog("OK", "已从 lut17.bak 还原原版 lut17.s5p", AppBrushes.Green);
+                    }
+                    else
+                    {
+                        AppendLog("跳过", "未找到 MODS\\lut17.bak 备份文件，为避免丢失 LUT 功能已跳过删除。", AppBrushes.Amber);
                     }
                 }
 

@@ -1,45 +1,55 @@
-# LUMIX S5 Luminol 插件套件与部署工具 (`lumix-s5-luminol-tools`)
+# LUMIX S5 Luminol 增强插件工具箱 (`lumix-s5-luminol-tools`)
 
-面向 **Panasonic LUMIX DC-S5 / DC-S5D（固件 V2.90）** 与开源框架 **[LumiMod/Luminol](https://github.com/LumiMod/Luminol)（ABI v3.1）** 的独立机内插件扩展包与 Windows 一键部署工具。
+> **把松下 S5 固件解锁后的「最后几块难用短板」，一次全补齐。**
+>
+> 安全清卡不丢插件 · 一键直达菜单 · 机内中文音效库（告别插电脑刷槽位，菜单重构先试听再保存） · 512 LUT 扩容 · 自动适配 S5助手 3.2.2 / 3.5.0，纯 SD 卡运行不刷机身。
+
+面向 **Panasonic LUMIX DC-S5 / DC-S5D（官方固件 V2.90）** 与开源框架 **[LumiMod/Luminol](https://github.com/LumiMod/Luminol)（ABI v3.1）** 的模块化机内增强插件与 Windows 单文件部署工具箱。
 
 ---
 
-## 包含的 4 个独立模块（可自由勾选）
+## 直击 5 大痛点（5 个独立模块，按需自由勾选）
 
-| 模块 | 文件名 | 版本 | 简介 |
+| 模块 | 文件名 | 版本 | 解决什么痛点 / 改善什么 |
 |---|---|---|---|
-| **1. 安全清卡插件** | `cleansd.s5p` | `v1.1.0` | 机内快速清空卡槽 1 / 卡槽 2 的 `DCIM` 与可选 `PRIVATE` 媒体文件，**100% 保留 `S5_DK.BIN`、`MODS\`、`LUT\`、`SFX\` 与配置**；默认跳过机内加锁保护照片，支持随时中止与清完冷重启刷新回放缓存。 |
-| **2. 菜单快捷键插件** | `menukey.s5p` | `v1.0.0` | 极简独立插件（`656 B`），在 Luminol「全局设置 → 按键映射」注册 **`唤起 Luminol 菜单`**，支持取景界面按自定义实体键或双键组合一键打开 Luminol（默认不绑定，零冲突）。 |
-| **3. 增强版音频库提示音** | `sfx.s5p` | `v2.2.0` | 基于官方 `sfx.s5p` 增强：移除冗余分页、槽位按 `00→27` 顺序排列、支持 `SFX\NAMES.TXT`（UTF-8）中文显示名，扫描 `SFX\` 最多 64 个 WAV，机内定向绑定到任意快门/对焦槽位并自动记忆。 |
-| **4. 左侧栏默认焦点优化** | `S5_DK.BIN` | `v1.0.0` | 可选替换 SD 卡核心：进入 Luminol 主菜单默认聚焦左侧一级栏（避免直入 LUT 子项）；部署工具首次替换自动备份原版为 `S5_DK.BAK`，随时可一键还原。 |
+| **1. 机内安全清卡** | `cleansd.s5p` | `v1.1.0` | **卡满不敢点“格式化”怕抹掉插件和 LUT？** 相机内一键清空 `DCIM` 与可选 `PRIVATE` 照片视频，**100% 保留插件、LUT、音效和设置**；默认跳过加锁保护照片。 |
+| **2. 菜单快捷键** | `menukey.s5p` | `v1.0.0` | **进 Luminol 菜单太深太繁琐？** 在「全局设置 → 按键映射」绑定实体键，拍照界面按一下秒开 Luminol（默认不绑定，零冲突）。 |
+| **3. 机内中文音效库** | `sfx.s5p` | `v2.3.0` | **原版换快门声靠电脑写死槽位、换声必拔卡，且菜单难调？** 电脑端在线试听一次批量导入最多 64 首音效，之后**全程在相机里自由换声**；重构极简菜单（00→27 顺序直白命名、自动扫描免刷新、中文显示、**无损先试听再保存**、保存后重启自动生效），并支持一键关闭对焦“滴滴”声。 |
+| **4. 菜单左侧栏优先聚焦** | `S5_DK.BIN` / `S5_DK_350.BIN` | `v1.0.0` | **原版进 Luminol 直接掉进 LUT 子菜单里？** 打开后默认停在左侧功能栏直接上下挑插件。**工具箱内置双版本核心并插卡自动匹配**：① `S5_DK.BIN`（适配 S5助手 3.0.1~3.2.2）；② `S5_DK_350.BIN`（适配 S5助手 3.5.0，完整保留触摸菜单与机内插件管理）。未知新版强提醒防覆盖，自动备份 `S5_DK.BAK` 随时还原。 |
+| **5. LUT 上限扩容 512** | `lut17_512.s5p` | `v1.0.0` | **S5助手 3.5.0 画廊 286 款装不下原版 256 上限？** 仅适配 S5助手 3.5.0，将机内 LUT 识别上限翻倍至 **512 个**，完整保留 3.5.0 格调跟随与双 LUT 叠加；自动备份 `MODS\lut17.bak` 随时还原。 |
+
+> **S5助手版本适配说明**：
+> - **模块 1~3（`cleansd.s5p`、`menukey.s5p`、`sfx.s5p`）**：基于 Luminol ABI v3 标准，**通用适配 S5助手 3.0.1 ~ 3.5.0 及原版 Luminol**。
+> - **模块 4（`S5_DK.BIN`）**：工具箱自动识别卡上是 `3.2.2` 还是 `3.5.0` 核心并精准匹配；检测到未知或更新版原版指纹时弹出强警告防止误覆盖。
+> - **模块 5（`lut17_512.s5p`）**：**仅适配 S5助手 3.5.0**（检测到旧版或未知版会弹窗拦截提醒）。
 
 ---
 
 ## 快速使用（推荐普通用户）
 
-1. 前往本仓库 **[Releases](https://github.com/kongbai9420/lumix-s5-luminol-tools/releases/latest)** 下载单文件程序 **`LUMIX_S5_Luminol增强插件工具箱.exe`**（内置全部 4 个模块，无需安装任何运行库）。
-2. 将已安装 Luminol（或 S5 助手 3.x）的 SD 卡插入电脑读卡器，双击打开工具：
-   - 自动检测可移动磁盘、自动读取 `S5_DK.BIN` 核验 **Luminol ABI v3 兼容性**；
-   - 自动解析各模块内嵌版本号（`S5VER1`）并标识 `已是最新` / `可升级` / `未安装`；
-   - 按需勾选要部署或卸载/还原的模块，点击 **「一键部署」** 即可。
+1. 前往本仓库 **[Releases](https://github.com/kongbai9420/lumix-s5-luminol-tools/releases/latest)** 下载单文件程序 **`LUMIX_S5_Luminol增强插件工具箱.exe`**（内置全部 5 个模块，无需安装运行库）。
+2. 将已安装 Luminol（或 S5助手 3.x）的 SD 卡插入电脑读卡器，双击打开工具箱：
+   - 自动识别可移动磁盘、核验 **Luminol ABI v3** 与 **S5助手 3.2.2 / 3.5.0 核心版本**；
+   - 自动读取各模块内嵌版本号（`S5VER1`）并标识 `已是最新` / `可升级` / `未安装`；
+   - 按需勾选要安装或卸载/还原的模块，点击 **「一键安装勾选功能到 SD 卡」** 即可。
 3. **在线社区音效库 & 本地批量导入**：
-   - 点击 **「在线音效库 (试听/导入)」** 实时拉取 [索尼云创社区](https://sony.leonardsaikou.top/sounds) 全部快门/提示音，支持分类筛选、关键词搜索、电脑试听与多选一键下载导入 SD 卡；
-   - 点击 **「本地导入 WAV」** 支持多选任意中文文件名 WAV，自动转为 16-bit PCM 单声道、分配安全 8.3 短名写入 `SFX\` 并自动登记中文名到 `SFX\NAMES.TXT`。
-4. 内置 **GitHub Releases 自动检查更新与一键自更新**，后续发布新版时程序会自动提示升级。
+   - 点击 **「在线音效库（试听/一键导入）」** 实时拉取 [索尼云创社区](https://sony.leonardsaikou.top/sounds) 音效，支持分类筛选、关键词搜索、电脑试听与多选一键导入 SD 卡；
+   - 点击 **「导入本地音效」** 支持多选任意 WAV，自动转为 16-bit PCM 单声道、分配安全 8.3 短名、自动清洗特殊字符（如 `α`→`A`、`Ⅱ`→`II`、剔除 Emoji）并登记中文名到 `SFX\NAMES.TXT`。
+4. 内置 **GitHub Releases 自动检查更新与一键自更新**。
 
 ---
 
 ## 源码结构（开发者）
 
-- `源码/plugins/`：3 款机内插件 C 源码（`cleansd.c`、`menukey.c`、`sfx.c`），配合 [LumiMod/Luminol](https://github.com/LumiMod/Luminol) ABI v3 SDK 与 Arm GNU Toolchain (`arm-none-eabi-gcc`) 编译为 `.s5p`。
+- `源码/plugins/`：3 款自研/增强机内插件 C 源码（`cleansd.c`、`menukey.c`、`sfx.c`），配合 [LumiMod/Luminol](https://github.com/LumiMod/Luminol) ABI v3 SDK 与 Arm GNU Toolchain (`arm-none-eabi-gcc`) 编译为 `.s5p`。
 - `源码/tools/DeployCleanSD.cs` + `app_icon.ico`：Windows 原生 .NET 4.x WPF 增强插件工具箱单文件源码，使用 Windows 自带 `csc.exe` 嵌入编译产物即可生成单文件 `.exe`。
 
 ---
 
 ## 安全声明与注意事项
-- **纯 SD 卡运行，不刷写机身 NAND / EEPROM**：删除 SD 卡对应 `.s5p` 或还原 `S5_DK.BAK` / `sfx.bak` 即可 100% 恢复原样。
+- **纯 SD 卡运行，不刷写机身 NAND / EEPROM**：删除 SD 卡对应 `.s5p` 或还原 `.bak` / `S5_DK.BAK` 即可 100% 恢复原样。
 - **清卡不可恢复**：使用安全清卡前请务必备份重要照片与视频，首次使用建议先用测试卡验证；清理中途切勿断电或热拔 SD 卡；清理完成后建议按提示重启相机刷新回放缓存。
 - 本项目以 **MIT License** 开源，按“现状”提供，作者不对因误操作、异常断电或固件版本差异导致的数据损失承担责任。
 
 ## 开源致谢
-本项目基于 **[LumiMod/Luminol](https://github.com/LumiMod/Luminol)**（MIT License）的 ABI v3 SDK、安全审计管线与插件架构开发，特此致谢。
+本项目基于 **[LumiMod/Luminol](https://github.com/LumiMod/Luminol)**（MIT License）的 ABI v3 SDK、安全审计管线与插件架构开发；在线音效试听目录实时拉取自 **[索尼云创社区](https://sony.leonardsaikou.top/sounds)**（仓库不内置第三方音频），特此致谢。
