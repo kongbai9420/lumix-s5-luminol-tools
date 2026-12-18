@@ -2955,21 +2955,51 @@ namespace DeployCleanSD
 
                     try
                     {
+                        string curDir = Path.GetDirectoryName(currentExe);
+                        string safeTag = string.IsNullOrWhiteSpace(rel.TagName) ? "latest" : rel.TagName.Trim();
+                        if (!safeTag.StartsWith("v", StringComparison.OrdinalIgnoreCase)) safeTag = "v" + safeTag;
+                        safeTag = Regex.Replace(safeTag, @"[^A-Za-z0-9.\-]", "");
+                        string targetExe = Path.Combine(curDir, "LUMIX_S5_Luminol增强插件工具箱_" + safeTag + ".exe");
+                        bool samePath = targetExe.Equals(currentExe, StringComparison.OrdinalIgnoreCase);
+
                         string batPath = Path.Combine(Path.GetTempPath(), "lumix_s5_tool_update.cmd");
-                        string bat = string.Format(
-                            "@echo off\r\n" +
-                            "chcp 65001 >nul\r\n" +
-                            "setlocal\r\n" +
-                            "for /L %%i in (1,1,15) do (\r\n" +
-                            "  timeout /t 1 /nobreak >nul\r\n" +
-                            "  move /Y \"{0}\" \"{1}\" >nul 2>&1 && goto :launch\r\n" +
-                            ")\r\n" +
-                            "goto :end\r\n" +
-                            ":launch\r\n" +
-                            "start \"\" \"{1}\"\r\n" +
-                            ":end\r\n" +
-                            "del \"%~f0\" >nul 2>&1\r\n",
-                            tempNewExe, currentExe);
+                        string bat;
+                        if (samePath)
+                        {
+                            bat = string.Format(
+                                "@echo off\r\n" +
+                                "chcp 65001 >nul\r\n" +
+                                "setlocal\r\n" +
+                                "for /L %%i in (1,1,15) do (\r\n" +
+                                "  timeout /t 1 /nobreak >nul\r\n" +
+                                "  move /Y \"{0}\" \"{1}\" >nul 2>&1 && goto :launch\r\n" +
+                                ")\r\n" +
+                                "goto :end\r\n" +
+                                ":launch\r\n" +
+                                "start \"\" \"{1}\"\r\n" +
+                                ":end\r\n" +
+                                "del \"%~f0\" >nul 2>&1\r\n",
+                                tempNewExe, currentExe);
+                        }
+                        else
+                        {
+                            bat = string.Format(
+                                "@echo off\r\n" +
+                                "chcp 65001 >nul\r\n" +
+                                "setlocal\r\n" +
+                                "for /L %%i in (1,1,15) do (\r\n" +
+                                "  timeout /t 1 /nobreak >nul\r\n" +
+                                "  del /F /Q \"{1}\" >nul 2>&1\r\n" +
+                                "  move /Y \"{0}\" \"{2}\" >nul 2>&1 && goto :launch\r\n" +
+                                ")\r\n" +
+                                "goto :end\r\n" +
+                                ":launch\r\n" +
+                                "del /F /Q \"{1}\" >nul 2>&1\r\n" +
+                                "start \"\" \"{2}\"\r\n" +
+                                ":end\r\n" +
+                                "del \"%~f0\" >nul 2>&1\r\n",
+                                tempNewExe, currentExe, targetExe);
+                        }
                         File.WriteAllText(batPath, bat, new UTF8Encoding(false));
 
                         AppendLog("更新", "下载校验通过，正在自动替换并重启新版...", AppBrushes.Green);

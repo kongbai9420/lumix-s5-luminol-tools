@@ -27,7 +27,7 @@
 
 ## 快速使用（推荐普通用户）
 
-1. 前往本仓库 **[Releases](https://github.com/kongbai9420/lumix-s5-luminol-tools/releases/latest)** 下载单文件程序 **`LUMIX_S5_Luminol增强插件工具箱.exe`**（内置全部 5 个模块，无需安装运行库）。
+1. 前往本仓库 **[Releases](https://github.com/kongbai9420/lumix-s5-luminol-tools/releases/latest)** 下载单文件程序 **`LUMIX_S5_Luminol增强插件工具箱_vX.Y.Z.exe`**（内置全部 5 个模块，无需安装运行库）。
 2. 将已安装 Luminol（或 S5助手 3.x）的 SD 卡插入电脑读卡器，双击打开工具箱：
    - 自动识别可移动磁盘、核验 **Luminol ABI v3** 与 **S5助手 3.2.2 / 3.5.0 核心版本**；
    - 自动读取各模块内嵌版本号（`S5VER1`）并标识 `已是最新` / `可升级` / `未安装`；
