@@ -182,7 +182,7 @@ namespace DeployCleanSD
 
     internal static class UpdateChecker
     {
-        internal const string APP_VERSION_STR = "1.6.0";
+        internal const string APP_VERSION_STR = "1.6.1";
         internal static readonly Version AppVersion = new Version(APP_VERSION_STR);
         internal const string REPO_URL = "https://github.com/kongbai9420/lumix-s5-luminol-tools";
         internal const string RELEASES_PAGE = "https://github.com/kongbai9420/lumix-s5-luminol-tools/releases";
