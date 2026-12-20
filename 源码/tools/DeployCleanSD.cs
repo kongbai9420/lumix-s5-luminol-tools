@@ -4,6 +4,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Media;
 using System.Net;
@@ -182,7 +183,7 @@ namespace DeployCleanSD
 
     internal static class UpdateChecker
     {
-        internal const string APP_VERSION_STR = "1.6.1";
+        internal const string APP_VERSION_STR = "1.7.3";
         internal static readonly Version AppVersion = new Version(APP_VERSION_STR);
         internal const string REPO_URL = "https://github.com/kongbai9420/lumix-s5-luminol-tools";
         internal const string RELEASES_PAGE = "https://github.com/kongbai9420/lumix-s5-luminol-tools/releases";
@@ -497,6 +498,732 @@ namespace DeployCleanSD
         }
     }
 
+    internal static class RefPhotoPacker
+    {
+        private const uint MAGIC_REF_IDX = 0x31464552u; // "REF1"
+        private const uint MAGIC_REF_PAK = 0x314B5052u; // "RPK1"
+        private const int TARGET_AREA = 102400; // ~1/6 of 960x640
+        private const int MAX_DIM = 360;
+        private const int MAX_REFS = 256;
+
+        internal sealed class RefEntry
+        {
+            public ushort Width;
+            public ushort Height;
+            public string Title;
+            public byte[] Rgb565BottomUp;
+        }
+
+        private static void FitSixthArea(int w, int h, out int nw, out int nh)
+        {
+            double scale = Math.Sqrt((double)TARGET_AREA / Math.Max(1.0, (double)w * (double)h));
+            nw = Math.Max(64, (int)Math.Round(w * scale));
+            nh = Math.Max(64, (int)Math.Round(h * scale));
+            if (nw > MAX_DIM)
+            {
+                nh = Math.Max(64, (int)Math.Round((double)nh * MAX_DIM / nw));
+                nw = MAX_DIM;
+            }
+            if (nh > MAX_DIM)
+            {
+                nw = Math.Max(64, (int)Math.Round((double)nw * MAX_DIM / nh));
+                nh = MAX_DIM;
+            }
+            nw &= ~1;
+            nh &= ~1;
+            if (nw < 64) nw = 64;
+            if (nh < 64) nh = 64;
+        }
+
+        private static BitmapSource ApplyExifOrientation(BitmapFrame frame)
+        {
+            try
+            {
+                var meta = frame.Metadata as BitmapMetadata;
+                if (meta != null && meta.ContainsQuery("System.Photo.Orientation"))
+                {
+                    object o = meta.GetQuery("System.Photo.Orientation");
+                    if (o != null)
+                    {
+                        ushort orient = Convert.ToUInt16(o);
+                        double angle = 0;
+                        if (orient == 6) angle = 90;
+                        else if (orient == 3) angle = 180;
+                        else if (orient == 8) angle = 270;
+                        if (angle != 0)
+                            return new TransformedBitmap(frame, new RotateTransform(angle));
+                    }
+                }
+            }
+            catch { }
+            return frame;
+        }
+
+        internal static RefEntry ConvertImageFile(string path, out string err)
+        {
+            err = null;
+            try
+            {
+                byte[] raw = File.ReadAllBytes(path);
+                using (var ms = new MemoryStream(raw))
+                {
+                    var decoder = BitmapDecoder.Create(ms, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
+                    if (decoder.Frames.Count == 0) { err = "无效图片文件"; return null; }
+                    BitmapSource src = ApplyExifOrientation(decoder.Frames[0]);
+                    int sw = src.PixelWidth;
+                    int sh = src.PixelHeight;
+                    if (sw <= 0 || sh <= 0) { err = "图片尺寸无效"; return null; }
+
+                    int nw, nh;
+                    FitSixthArea(sw, sh, out nw, out nh);
+
+                    // High-quality resize via WPF DrawingVisual -> RenderTargetBitmap
+                    var dv = new DrawingVisual();
+                    using (var dc = dv.RenderOpen())
+                    {
+                        RenderOptions.SetBitmapScalingMode(dv, BitmapScalingMode.HighQuality);
+                        dc.DrawImage(src, new Rect(0, 0, nw, nh));
+                    }
+                    var rtb = new RenderTargetBitmap(nw, nh, 96, 96, PixelFormats.Pbgra32);
+                    rtb.Render(dv);
+                    var bgr = new FormatConvertedBitmap(rtb, PixelFormats.Bgr32, null, 0);
+
+                    int stride = nw * 4;
+                    byte[] px = new byte[stride * nh];
+                    bgr.CopyPixels(px, stride, 0);
+
+                    // Encode bottom-up RGB565 little-endian (1:1 identical to pack_refs.py)
+                    byte[] out565 = new byte[nw * nh * 2];
+                    int dst = 0;
+                    for (int y = nh - 1; y >= 0; y--)
+                    {
+                        int row = y * stride;
+                        for (int x = 0; x < nw; x++)
+                        {
+                            int o = row + x * 4;
+                            byte b = px[o];
+                            byte g = px[o + 1];
+                            byte r = px[o + 2];
+                            ushort v = (ushort)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3));
+                            out565[dst++] = (byte)(v & 0xFF);
+                            out565[dst++] = (byte)((v >> 8) & 0xFF);
+                        }
+                    }
+
+                    string stem = Path.GetFileNameWithoutExtension(path).Trim();
+                    string title = WavImporter.SanitizeCameraTitle(stem);
+                    if (title.Length > 31) title = title.Substring(0, 31);
+
+                    return new RefEntry
+                    {
+                        Width = (ushort)nw,
+                        Height = (ushort)nh,
+                        Title = title,
+                        Rgb565BottomUp = out565
+                    };
+                }
+            }
+            catch (Exception ex)
+            {
+                err = ex.Message;
+                return null;
+            }
+        }
+
+        internal static List<RefEntry> LoadExisting(string refsDir)
+        {
+            var list = new List<RefEntry>();
+            string idxPath = Path.Combine(refsDir, "INDEX.BIN");
+            string pakPath = Path.Combine(refsDir, "REFS.PAK");
+            if (!File.Exists(idxPath) || !File.Exists(pakPath)) return list;
+            try
+            {
+                byte[] idx = File.ReadAllBytes(idxPath);
+                byte[] pak = File.ReadAllBytes(pakPath);
+                if (idx.Length < 32 || pak.Length < 8) return list;
+                if (BitConverter.ToUInt32(idx, 0) != MAGIC_REF_IDX || BitConverter.ToUInt32(pak, 0) != MAGIC_REF_PAK)
+                    return list;
+                ushort n = BitConverter.ToUInt16(idx, 6);
+                if (n > MAX_REFS) n = MAX_REFS;
+                for (int i = 0; i < n; i++)
+                {
+                    int off = 32 + i * 76;
+                    if (off + 76 > idx.Length) break;
+                    ushort w = BitConverter.ToUInt16(idx, off);
+                    ushort h = BitConverter.ToUInt16(idx, off + 2);
+                    uint roff = BitConverter.ToUInt32(idx, off + 4);
+                    uint rlen = BitConverter.ToUInt32(idx, off + 8);
+                    if (roff + rlen > (uint)pak.Length || w == 0 || h == 0) continue;
+                    string title = Encoding.Unicode.GetString(idx, off + 12, 64).TrimEnd('\0');
+                    byte[] blob = new byte[rlen];
+                    Buffer.BlockCopy(pak, (int)roff, blob, 0, (int)rlen);
+                    list.Add(new RefEntry { Width = w, Height = h, Title = title, Rgb565BottomUp = blob });
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        internal static void SavePack(string refsDir, List<RefEntry> entries)
+        {
+            Directory.CreateDirectory(refsDir);
+            int count = Math.Min(entries.Count, MAX_REFS);
+            using (var pakMs = new MemoryStream())
+            using (var idxMs = new MemoryStream())
+            using (var pakBw = new BinaryWriter(pakMs))
+            using (var idxBw = new BinaryWriter(idxMs))
+            {
+                pakBw.Write(MAGIC_REF_PAK);
+                pakBw.Write((uint)count);
+
+                idxBw.Write(MAGIC_REF_IDX);
+                idxBw.Write((ushort)1);
+                idxBw.Write((ushort)count);
+                idxBw.Write((ushort)0);
+                idxBw.Write(new byte[22]);
+
+                for (int i = 0; i < count; i++)
+                {
+                    var e = entries[i];
+                    uint offset = (uint)pakMs.Position;
+                    uint length = (uint)e.Rgb565BottomUp.Length;
+                    pakBw.Write(e.Rgb565BottomUp);
+
+                    idxBw.Write(e.Width);
+                    idxBw.Write(e.Height);
+                    idxBw.Write(offset);
+                    idxBw.Write(length);
+
+                    byte[] nameBuf = new byte[64];
+                    string t = e.Title ?? "";
+                    if (t.Length > 31) t = t.Substring(0, 31);
+                    byte[] u16 = Encoding.Unicode.GetBytes(t);
+                    Buffer.BlockCopy(u16, 0, nameBuf, 0, Math.Min(62, u16.Length));
+                    idxBw.Write(nameBuf);
+                }
+
+                File.WriteAllBytes(Path.Combine(refsDir, "REFS.PAK"), pakMs.ToArray());
+                File.WriteAllBytes(Path.Combine(refsDir, "INDEX.BIN"), idxMs.ToArray());
+            }
+        }
+    }
+
+    internal static class PosePackHelper
+    {
+        private const uint MAGIC_POS1 = 0x31534F50u; // "POS1"
+        private const uint MAGIC_REF1 = 0x31464552u; // "REF1"
+        private const long MAX_SCAN_ZIP_BYTES = 100L * 1024L * 1024L;
+
+        internal sealed class PosePackInfo
+        {
+            public bool IsZip;
+            public string SourcePath;
+            public ushort NumCats;
+            public ushort NumPoses;
+            public int PakCount;
+            public bool HasDemoRefs;
+        }
+
+        private static bool IsCatPakName(string fileName)
+        {
+            if (string.IsNullOrEmpty(fileName)) return false;
+            if (fileName.IndexOf('/') >= 0 || fileName.IndexOf('\\') >= 0 || fileName.Contains("..")) return false;
+            string up = fileName.ToUpperInvariant();
+            if (!up.StartsWith("CAT", StringComparison.Ordinal) || !up.EndsWith(".PAK", StringComparison.Ordinal))
+                return false;
+            if (up.Length < 8 || up.Length > 12) return false;
+            for (int i = 3; i < up.Length - 4; i++)
+            {
+                char c = up[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || c == '_'))
+                    return false;
+            }
+            return true;
+        }
+
+        private static string NormalizeZipDir(string fullName)
+        {
+            if (string.IsNullOrEmpty(fullName)) return "";
+            string norm = fullName.Replace('\\', '/');
+            int slash = norm.LastIndexOf('/');
+            return (slash >= 0) ? norm.Substring(0, slash + 1) : "";
+        }
+
+        private static string ZipEntryFileName(string fullName)
+        {
+            if (string.IsNullOrEmpty(fullName)) return "";
+            string norm = fullName.Replace('\\', '/');
+            int slash = norm.LastIndexOf('/');
+            return (slash >= 0) ? norm.Substring(slash + 1) : norm;
+        }
+
+        private static byte[] ReadEntryBytes(ZipArchiveEntry entry, int maxBytes)
+        {
+            using (var s = entry.Open())
+            using (var ms = new MemoryStream())
+            {
+                byte[] buf = new byte[4096];
+                int total = 0;
+                while (total < maxBytes)
+                {
+                    int want = Math.Min(buf.Length, maxBytes - total);
+                    int n = s.Read(buf, 0, want);
+                    if (n <= 0) break;
+                    ms.Write(buf, 0, n);
+                    total += n;
+                }
+                return ms.ToArray();
+            }
+        }
+
+        private static bool TryParsePos1Header(byte[] hdr, out ushort numCats, out ushort numPoses)
+        {
+            numCats = 0;
+            numPoses = 0;
+            if (hdr == null || hdr.Length < 32) return false;
+            uint magic = BitConverter.ToUInt32(hdr, 0);
+            ushort ver = BitConverter.ToUInt16(hdr, 4);
+            ushort w = BitConverter.ToUInt16(hdr, 6);
+            ushort h = BitConverter.ToUInt16(hdr, 8);
+            ushort nc = BitConverter.ToUInt16(hdr, 10);
+            ushort np = BitConverter.ToUInt16(hdr, 12);
+            if (magic != MAGIC_POS1 || ver != 1 || w != 360 || h != 480 || nc == 0 || nc > 32 || np == 0 || np > 1024)
+                return false;
+            numCats = nc;
+            numPoses = np;
+            return true;
+        }
+
+        private static bool IsRef1Header(byte[] hdr)
+        {
+            return hdr != null && hdr.Length >= 32 &&
+                   BitConverter.ToUInt32(hdr, 0) == MAGIC_REF1 &&
+                   BitConverter.ToUInt16(hdr, 4) == 1 &&
+                   BitConverter.ToUInt16(hdr, 6) > 0;
+        }
+
+        internal static bool TryInspectZip(string zipPath, out PosePackInfo info, out string err)
+        {
+            info = null;
+            err = null;
+            if (string.IsNullOrEmpty(zipPath) || !File.Exists(zipPath))
+            {
+                err = "ZIP 文件不存在";
+                return false;
+            }
+            try
+            {
+                using (var zf = ZipFile.OpenRead(zipPath))
+                {
+                    ZipArchiveEntry posIdxEntry = null;
+                    string posPrefix = null;
+                    ushort numCats = 0, numPoses = 0;
+
+                    foreach (var e in zf.Entries)
+                    {
+                        string fn = ZipEntryFileName(e.FullName);
+                        if (!fn.Equals("INDEX.BIN", StringComparison.OrdinalIgnoreCase)) continue;
+                        byte[] hdr = ReadEntryBytes(e, 32);
+                        if (TryParsePos1Header(hdr, out numCats, out numPoses))
+                        {
+                            posIdxEntry = e;
+                            posPrefix = NormalizeZipDir(e.FullName);
+                            break;
+                        }
+                    }
+
+                    if (posIdxEntry == null)
+                    {
+                        err = "压缩包内未找到有效的动作库 INDEX.BIN（POS1 格式）";
+                        return false;
+                    }
+
+                    int pakCnt = 0;
+                    foreach (var e in zf.Entries)
+                    {
+                        if (!NormalizeZipDir(e.FullName).Equals(posPrefix, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (IsCatPakName(ZipEntryFileName(e.FullName)))
+                            pakCnt++;
+                    }
+                    if (pakCnt == 0)
+                    {
+                        err = "压缩包内缺少 CAT*.PAK 动作数据包";
+                        return false;
+                    }
+
+                    bool hasRefs = false;
+                    foreach (var e in zf.Entries)
+                    {
+                        if (!ZipEntryFileName(e.FullName).Equals("INDEX.BIN", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        string rPrefix = NormalizeZipDir(e.FullName);
+                        if (rPrefix.Equals(posPrefix, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        byte[] hdr = ReadEntryBytes(e, 32);
+                        if (!IsRef1Header(hdr)) continue;
+                        bool hasRefPak = zf.Entries.Any(p =>
+                            NormalizeZipDir(p.FullName).Equals(rPrefix, StringComparison.OrdinalIgnoreCase) &&
+                            ZipEntryFileName(p.FullName).Equals("REFS.PAK", StringComparison.OrdinalIgnoreCase));
+                        if (hasRefPak) { hasRefs = true; break; }
+                    }
+
+                    info = new PosePackInfo
+                    {
+                        IsZip = true,
+                        SourcePath = Path.GetFullPath(zipPath),
+                        NumCats = numCats,
+                        NumPoses = numPoses,
+                        PakCount = pakCnt,
+                        HasDemoRefs = hasRefs
+                    };
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                err = "无法读取 ZIP 压缩包：" + ex.Message;
+                return false;
+            }
+        }
+
+        private static bool TryInspectExactPoseDir(string dir, out PosePackInfo info)
+        {
+            info = null;
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return false;
+            string idxPath = Path.Combine(dir, "INDEX.BIN");
+            if (!File.Exists(idxPath)) return false;
+            try
+            {
+                byte[] hdr = new byte[32];
+                using (var fs = File.OpenRead(idxPath))
+                {
+                    if (fs.Read(hdr, 0, 32) < 32) return false;
+                }
+                ushort numCats, numPoses;
+                if (!TryParsePos1Header(hdr, out numCats, out numPoses)) return false;
+
+                int pakCnt = 0;
+                foreach (string f in Directory.GetFiles(dir, "CAT*.PAK"))
+                {
+                    if (IsCatPakName(Path.GetFileName(f))) pakCnt++;
+                }
+                if (pakCnt == 0) return false;
+
+                string parent = Path.GetDirectoryName(Path.GetFullPath(dir).TrimEnd('\\', '/')) ?? "";
+                string siblingRefs = Path.Combine(parent, "REFS");
+                bool hasRefs = Directory.Exists(siblingRefs) &&
+                               File.Exists(Path.Combine(siblingRefs, "INDEX.BIN")) &&
+                               File.Exists(Path.Combine(siblingRefs, "REFS.PAK"));
+
+                info = new PosePackInfo
+                {
+                    IsZip = false,
+                    SourcePath = Path.GetFullPath(dir),
+                    NumCats = numCats,
+                    NumPoses = numPoses,
+                    PakCount = pakCnt,
+                    HasDemoRefs = hasRefs
+                };
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static bool TryInspectDirectory(string rootDir, out PosePackInfo info, out string err)
+        {
+            info = null;
+            err = null;
+            if (string.IsNullOrEmpty(rootDir) || !Directory.Exists(rootDir))
+            {
+                err = "目录不存在";
+                return false;
+            }
+
+            string[] directSubs =
+            {
+                rootDir,
+                Path.Combine(rootDir, "POSES"),
+                Path.Combine(rootDir, @"LUMIX\POSES"),
+                Path.Combine(rootDir, @"POSE_PACK\LUMIX\POSES")
+            };
+            foreach (string c in directSubs)
+            {
+                if (TryInspectExactPoseDir(c, out info)) return true;
+            }
+
+            // Also inspect 1-level subdirectories (e.g., extracted wrapper folder -> POSES\)
+            try
+            {
+                foreach (string sub in Directory.GetDirectories(rootDir))
+                {
+                    if (TryInspectExactPoseDir(sub, out info)) return true;
+                    if (TryInspectExactPoseDir(Path.Combine(sub, "POSES"), out info)) return true;
+                    if (TryInspectExactPoseDir(Path.Combine(sub, @"LUMIX\POSES"), out info)) return true;
+                }
+            }
+            catch { }
+
+            err = "所选目录（含下级 POSES / LUMIX\\POSES）未找到有效的动作库 INDEX.BIN + CAT*.PAK";
+            return false;
+        }
+
+        internal static bool TryResolveAnySource(string path, out PosePackInfo info, out string err)
+        {
+            info = null;
+            err = null;
+            if (string.IsNullOrEmpty(path))
+            {
+                err = "路径为空";
+                return false;
+            }
+            if (File.Exists(path))
+            {
+                if (path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                    return TryInspectZip(path, out info, out err);
+                string parentDir = Path.GetDirectoryName(path);
+                return TryInspectDirectory(parentDir, out info, out err);
+            }
+            if (Directory.Exists(path))
+            {
+                if (TryInspectDirectory(path, out info, out err)) return true;
+                // Fallback: check if the directory itself directly contains a Pose ZIP
+                try
+                {
+                    foreach (string z in Directory.GetFiles(path, "*.zip"))
+                    {
+                        var fi = new FileInfo(z);
+                        if (fi.Length > 0 && fi.Length <= MAX_SCAN_ZIP_BYTES)
+                        {
+                            string zerr;
+                            if (TryInspectZip(z, out info, out zerr)) return true;
+                        }
+                    }
+                }
+                catch { }
+                return false;
+            }
+            err = "文件或目录不存在";
+            return false;
+        }
+
+        private static PosePackInfo TryFindPoseZipInDir(string dir, bool requireKeyword)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return null;
+            try
+            {
+                var zips = Directory.GetFiles(dir, "*.zip")
+                    .OrderByDescending(f =>
+                    {
+                        string n = Path.GetFileName(f).ToUpperInvariant();
+                        int score = 0;
+                        if (n.Contains("动作") || n.Contains("POSE")) score += 10;
+                        if (n.Contains("LUMIX") || n.Contains("709")) score += 5;
+                        return score;
+                    })
+                    .ThenByDescending(f => File.GetLastWriteTimeUtc(f));
+
+                foreach (string z in zips)
+                {
+                    string n = Path.GetFileName(z).ToUpperInvariant();
+                    if (requireKeyword && !n.Contains("动作") && !n.Contains("POSE"))
+                        continue;
+                    var fi = new FileInfo(z);
+                    if (fi.Length <= 0 || fi.Length > MAX_SCAN_ZIP_BYTES) continue;
+                    PosePackInfo info;
+                    string err;
+                    if (TryInspectZip(z, out info, out err))
+                        return info;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        internal static PosePackInfo FindDefaultSource()
+        {
+            string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+
+            // 1. Prefer portable Pose ZIP placed right alongside the toolbox exe (or in 构建产物\)
+            PosePackInfo found = TryFindPoseZipInDir(exeDir, false);
+            if (found != null) return found;
+
+            string[] dirCands =
+            {
+                Path.Combine(exeDir, "POSES"),
+                Path.Combine(exeDir, @"LUMIX\POSES"),
+                Path.Combine(exeDir, @"..\POSES"),
+                Path.Combine(exeDir, @"..\构建产物\POSES"),
+                Path.Combine(exeDir, @"..\..\松下s5m2\sd-assets\POSE_PACK\LUMIX\POSES"),
+                @"c:\AI\相机开发\松下s5m2\sd-assets\POSE_PACK\LUMIX\POSES"
+            };
+            // Also check parent 构建产物\ for a Pose ZIP before falling back to dev folder
+            try
+            {
+                string buildDir = Path.GetFullPath(Path.Combine(exeDir, @"..\构建产物"));
+                if (!buildDir.Equals(Path.GetFullPath(exeDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                {
+                    found = TryFindPoseZipInDir(buildDir, true);
+                    if (found != null) return found;
+                }
+            }
+            catch { }
+
+            foreach (string c in dirCands)
+            {
+                try
+                {
+                    string full = Path.GetFullPath(c);
+                    PosePackInfo info;
+                    if (TryInspectExactPoseDir(full, out info))
+                        return info;
+                }
+                catch { }
+            }
+
+            // 2. Check user's Downloads & Desktop for downloaded Pose ZIP archives
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(userProfile))
+            {
+                found = TryFindPoseZipInDir(Path.Combine(userProfile, "Downloads"), true);
+                if (found != null) return found;
+            }
+            string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            if (!string.IsNullOrEmpty(desktop))
+            {
+                found = TryFindPoseZipInDir(desktop, true);
+                if (found != null) return found;
+            }
+
+            return null;
+        }
+
+        private static long CopyZipEntryToFile(ZipArchiveEntry entry, string dstPath)
+        {
+            using (var src = entry.Open())
+            using (var dst = File.Create(dstPath))
+            {
+                src.CopyTo(dst);
+                return dst.Length;
+            }
+        }
+
+        internal static void InstallToSd(PosePackInfo src, string sdRoot,
+            out long totalBytes, out int pakCnt, out bool copiedDemoRefs)
+        {
+            totalBytes = 0;
+            pakCnt = 0;
+            copiedDemoRefs = false;
+
+            string dstPoseDir = Path.Combine(sdRoot, "POSES");
+            string dstRefDir = Path.Combine(sdRoot, "REFS");
+            Directory.CreateDirectory(dstPoseDir);
+
+            if (src.IsZip)
+            {
+                using (var zf = ZipFile.OpenRead(src.SourcePath))
+                {
+                    ZipArchiveEntry posIdx = null;
+                    string posPrefix = null;
+                    ushort nc, np;
+                    foreach (var e in zf.Entries)
+                    {
+                        if (!ZipEntryFileName(e.FullName).Equals("INDEX.BIN", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (TryParsePos1Header(ReadEntryBytes(e, 32), out nc, out np))
+                        {
+                            posIdx = e;
+                            posPrefix = NormalizeZipDir(e.FullName);
+                            break;
+                        }
+                    }
+                    if (posIdx == null)
+                        throw new InvalidOperationException("ZIP 内缺少有效的 POS1 INDEX.BIN");
+
+                    totalBytes += CopyZipEntryToFile(posIdx, Path.Combine(dstPoseDir, "INDEX.BIN"));
+
+                    foreach (var e in zf.Entries)
+                    {
+                        if (!NormalizeZipDir(e.FullName).Equals(posPrefix, StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        string fn = ZipEntryFileName(e.FullName);
+                        if (!IsCatPakName(fn)) continue;
+                        string dstPak = Path.Combine(dstPoseDir, fn.ToUpperInvariant());
+                        totalBytes += CopyZipEntryToFile(e, dstPak);
+                        pakCnt++;
+                    }
+                    if (pakCnt == 0)
+                        throw new InvalidOperationException("ZIP 内未解压出任何 CAT*.PAK 动作包");
+
+                    // Optional demo REFS inside the same ZIP (only if SD card doesn't already have REFS\INDEX.BIN)
+                    if (!File.Exists(Path.Combine(dstRefDir, "INDEX.BIN")))
+                    {
+                        ZipArchiveEntry refIdx = null;
+                        string refPrefix = null;
+                        foreach (var e in zf.Entries)
+                        {
+                            if (!ZipEntryFileName(e.FullName).Equals("INDEX.BIN", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            string rp = NormalizeZipDir(e.FullName);
+                            if (rp.Equals(posPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                            if (IsRef1Header(ReadEntryBytes(e, 32)))
+                            {
+                                refIdx = e;
+                                refPrefix = rp;
+                                break;
+                            }
+                        }
+                        if (refIdx != null)
+                        {
+                            ZipArchiveEntry refPak = zf.Entries.FirstOrDefault(p =>
+                                NormalizeZipDir(p.FullName).Equals(refPrefix, StringComparison.OrdinalIgnoreCase) &&
+                                ZipEntryFileName(p.FullName).Equals("REFS.PAK", StringComparison.OrdinalIgnoreCase));
+                            if (refPak != null)
+                            {
+                                Directory.CreateDirectory(dstRefDir);
+                                CopyZipEntryToFile(refIdx, Path.Combine(dstRefDir, "INDEX.BIN"));
+                                CopyZipEntryToFile(refPak, Path.Combine(dstRefDir, "REFS.PAK"));
+                                copiedDemoRefs = true;
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                string idxSrc = Path.Combine(src.SourcePath, "INDEX.BIN");
+                File.Copy(idxSrc, Path.Combine(dstPoseDir, "INDEX.BIN"), true);
+                totalBytes += new FileInfo(idxSrc).Length;
+
+                foreach (string pak in Directory.GetFiles(src.SourcePath, "CAT*.PAK"))
+                {
+                    string fn = Path.GetFileName(pak);
+                    if (!IsCatPakName(fn)) continue;
+                    string dstPak = Path.Combine(dstPoseDir, fn.ToUpperInvariant());
+                    File.Copy(pak, dstPak, true);
+                    totalBytes += new FileInfo(pak).Length;
+                    pakCnt++;
+                }
+
+                string parent = Path.GetDirectoryName(src.SourcePath.TrimEnd('\\', '/')) ?? "";
+                string siblingRefs = Path.Combine(parent, "REFS");
+                if (Directory.Exists(siblingRefs) &&
+                    File.Exists(Path.Combine(siblingRefs, "INDEX.BIN")) &&
+                    File.Exists(Path.Combine(siblingRefs, "REFS.PAK")) &&
+                    !File.Exists(Path.Combine(dstRefDir, "INDEX.BIN")))
+                {
+                    Directory.CreateDirectory(dstRefDir);
+                    File.Copy(Path.Combine(siblingRefs, "INDEX.BIN"), Path.Combine(dstRefDir, "INDEX.BIN"), true);
+                    File.Copy(Path.Combine(siblingRefs, "REFS.PAK"), Path.Combine(dstRefDir, "REFS.PAK"), true);
+                    copiedDemoRefs = true;
+                }
+            }
+        }
+    }
+
     public sealed class OnlineSoundItem : INotifyPropertyChanged
     {
         private bool _isChecked;
@@ -704,6 +1431,13 @@ namespace DeployCleanSD
         public uint Lut512Crc32 { get; set; }
         public Version Lut512Ver { get; set; }
 
+        public bool PoseFileExists { get; set; }
+        public bool PoseInList { get; set; }
+        public uint PoseCrc32 { get; set; }
+        public Version PoseVer { get; set; }
+        public bool HasPosePack { get; set; }
+        public bool HasRefPack { get; set; }
+
         public bool IsCompatible { get; set; }
         public bool IsAbiMismatch { get; set; }
     }
@@ -739,8 +1473,9 @@ namespace DeployCleanSD
 <Window xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
         xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'
         Title='LUMIX S5 Luminol 增强插件工具箱'
-        Width='780' Height='1032'
-        ResizeMode='CanMinimize'
+        Width='810' Height='980'
+        MinWidth='760' MinHeight='780'
+        ResizeMode='CanResize'
         WindowStartupLocation='CenterScreen'
         Background='#0E1116'
         Foreground='#F0F3F7'
@@ -941,14 +1676,14 @@ namespace DeployCleanSD
         </Style>
     </Window.Resources>
 
-    <Grid Margin='24,18,24,14'>
+    <Grid Margin='24,16,24,12'>
         <Grid.RowDefinitions>
             <RowDefinition Height='Auto'/>
             <RowDefinition Height='Auto'/>
-            <RowDefinition Height='Auto'/>
-            <RowDefinition Height='Auto'/>
-            <RowDefinition Height='Auto'/>
             <RowDefinition Height='*'/>
+            <RowDefinition Height='Auto'/>
+            <RowDefinition Height='Auto'/>
+            <RowDefinition Height='118'/>
             <RowDefinition Height='Auto'/>
         </Grid.RowDefinitions>
 
@@ -1042,20 +1777,31 @@ namespace DeployCleanSD
             </Grid>
         </Border>
 
-        <!-- 卡片 2：四项独立模块自由勾选 -->
-        <Border Grid.Row='2' Background='#161B22' BorderBrush='#262E3A' BorderThickness='1' CornerRadius='12' Padding='14,12' Margin='0,0,0,10'>
-            <StackPanel>
-                <DockPanel Margin='0,0,0,9'>
+        <!-- 卡片 2：六项独立模块自由勾选 -->
+        <Border Grid.Row='2' Background='#161B22' BorderBrush='#262E3A' BorderThickness='1' CornerRadius='12' Padding='14,11' Margin='0,0,0,9'>
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height='Auto'/>
+                    <RowDefinition Height='*'/>
+                </Grid.RowDefinitions>
+                <DockPanel Grid.Row='0' Margin='0,0,0,8'>
                     <StackPanel DockPanel.Dock='Right' Orientation='Horizontal' VerticalAlignment='Center'>
-                        <Button x:Name='BtnOnlineAudio' Style='{StaticResource SmallBtn}' Content='在线音效库（试听/一键导入）'
-                                Foreground='#F0AD14' BorderBrush='#5E4514' Margin='0,0,6,0'/>
-                        <Button x:Name='BtnImportAudio' Style='{StaticResource SmallBtn}' Content='导入本地音效'/>
+                        <Button x:Name='BtnOnlineAudio' Style='{StaticResource SmallBtn}' Content='在线音效库'
+                                Foreground='#F0AD14' BorderBrush='#5E4514' Margin='0,0,5,0'/>
+                        <Button x:Name='BtnImportAudio' Style='{StaticResource SmallBtn}' Content='导入音效' Margin='0,0,5,0'/>
+                        <Button x:Name='BtnImportPoses' Style='{StaticResource SmallBtn}' Content='写入动作库'
+                                ToolTip='自动识别本机/同目录动作库压缩包(.zip)或目录，也支持手动选择 .zip/其他目录，或直接将压缩包/文件夹拖入窗口'
+                                Foreground='#34D399' BorderBrush='#1E5440' Margin='0,0,5,0'/>
+                        <Button x:Name='BtnImportRefs' Style='{StaticResource SmallBtn}' Content='打包参考照片'
+                                Foreground='#38BDF8' BorderBrush='#1E4B63'/>
                     </StackPanel>
                     <TextBlock Text='第 2 步：勾选想要安装或卸载的功能' FontSize='13.5' FontWeight='Bold' Foreground='#F0F3F7' VerticalAlignment='Center'/>
                 </DockPanel>
 
+                <ScrollViewer Grid.Row='1' VerticalScrollBarVisibility='Auto' HorizontalScrollBarVisibility='Disabled' Padding='0,0,4,0'>
+                    <StackPanel>
                 <!-- 选项 1：安全清卡 -->
-                <CheckBox x:Name='ChkCleanSd' Style='{StaticResource OptionCheckBox}' IsChecked='True' Margin='0,0,0,7'>
+                <CheckBox x:Name='ChkCleanSd' Style='{StaticResource OptionCheckBox}' IsChecked='True' Margin='0,0,0,6'>
                     <DockPanel>
                         <Border x:Name='PillCleanSd' DockPanel.Dock='Right' Background='#232A35' BorderBrush='#364050' BorderThickness='1'
                                 CornerRadius='10' Padding='9,2.5' VerticalAlignment='Center' Margin='10,0,0,0'>
@@ -1063,16 +1809,16 @@ namespace DeployCleanSD
                         </Border>
                         <StackPanel>
                             <StackPanel Orientation='Horizontal'>
-                                <TextBlock Text='1. 机内安全清卡（不删插件和滤镜）' Foreground='#F0F3F7' FontSize='13' FontWeight='Bold'/>
-                                <TextBlock x:Name='TxtSizeCleanSd' Text='  (cleansd.s5p · 4.7 KB)' Foreground='#7E8999' FontSize='11.2' VerticalAlignment='Center'/>
+                                <TextBlock Text='1. 机内安全清卡（不删插件和滤镜）' Foreground='#F0F3F7' FontSize='12.8' FontWeight='Bold'/>
+                                <TextBlock x:Name='TxtSizeCleanSd' Text='  (cleansd.s5p · 4.7 KB)' Foreground='#7E8999' FontSize='11' VerticalAlignment='Center'/>
                             </StackPanel>
-                            <TextBlock Text='清空照片视频但 100% 保留插件、LUT 滤镜、音效和设置（默认不删加锁照片），再也不怕原厂格式化误删插件。用法：装好进相机 Luminol →「安全清卡」一键清理（通用 3.0.1~3.5.0）。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
+                            <TextBlock Text='清空照片视频但 100% 保留插件、LUT 滤镜、音效和设置（默认不删加锁照片），再也不怕原厂格式化误删插件。用法：Luminol →「安全清卡」一键清理（通用 3.0.1~3.5.0）。' Foreground='#9BA7B8' FontSize='11' Margin='0,2.5,0,0' TextWrapping='Wrap' LineHeight='15.5'/>
                         </StackPanel>
                     </DockPanel>
                 </CheckBox>
 
                 <!-- 选项 2：快捷键唤起 Luminol 菜单 -->
-                <CheckBox x:Name='ChkMenuKey' Style='{StaticResource OptionCheckBox}' IsChecked='True' Margin='0,0,0,7'>
+                <CheckBox x:Name='ChkMenuKey' Style='{StaticResource OptionCheckBox}' IsChecked='True' Margin='0,0,0,6'>
                     <DockPanel>
                         <Border x:Name='PillMenuKey' DockPanel.Dock='Right' Background='#232A35' BorderBrush='#364050' BorderThickness='1'
                                 CornerRadius='10' Padding='9,2.5' VerticalAlignment='Center' Margin='10,0,0,0'>
@@ -1080,16 +1826,16 @@ namespace DeployCleanSD
                         </Border>
                         <StackPanel>
                             <StackPanel Orientation='Horizontal'>
-                                <TextBlock Text='2. 快捷键一键打开 Luminol 菜单' Foreground='#F0F3F7' FontSize='13' FontWeight='Bold'/>
-                                <TextBlock x:Name='TxtSizeMenuKey' Text='  (menukey.s5p · 0.6 KB)' Foreground='#7E8999' FontSize='11.2' VerticalAlignment='Center'/>
+                                <TextBlock Text='2. 快捷键一键打开 Luminol 菜单' Foreground='#F0F3F7' FontSize='12.8' FontWeight='Bold'/>
+                                <TextBlock x:Name='TxtSizeMenuKey' Text='  (menukey.s5p · 0.6 KB)' Foreground='#7E8999' FontSize='11' VerticalAlignment='Center'/>
                             </StackPanel>
-                            <TextBlock Text='拍照取景界面按一下实体键即可秒开 Luminol，不用每次钻深层设置翻找。用法：装好进机内「全局设置 → 按键映射」绑定顺手实体键即可（通用 3.0.1~3.5.0）。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
+                            <TextBlock Text='拍照取景界面按一下实体键即可秒开 Luminol，不用每次钻深层设置翻找。用法：进机内「全局设置 → 按键映射」绑定顺手实体键即可（通用 3.0.1~3.5.0）。' Foreground='#9BA7B8' FontSize='11' Margin='0,2.5,0,0' TextWrapping='Wrap' LineHeight='15.5'/>
                         </StackPanel>
                     </DockPanel>
                 </CheckBox>
 
                 <!-- 选项 3：增强版音频库提示音插件 -->
-                <CheckBox x:Name='ChkSfxLib' Style='{StaticResource OptionCheckBox}' IsChecked='True' Margin='0,0,0,7'>
+                <CheckBox x:Name='ChkSfxLib' Style='{StaticResource OptionCheckBox}' IsChecked='True' Margin='0,0,0,6'>
                     <DockPanel>
                         <Border x:Name='PillSfxLib' DockPanel.Dock='Right' Background='#232A35' BorderBrush='#364050' BorderThickness='1'
                                 CornerRadius='10' Padding='9,2.5' VerticalAlignment='Center' Margin='10,0,0,0'>
@@ -1097,16 +1843,33 @@ namespace DeployCleanSD
                         </Border>
                         <StackPanel>
                             <StackPanel Orientation='Horizontal'>
-                                <TextBlock Text='3. 机内中文音效库（菜单重构 · 告别插电脑刷槽位）' Foreground='#F0F3F7' FontSize='13' FontWeight='Bold'/>
-                                <TextBlock x:Name='TxtSizeSfxLib' Text='  (sfx.s5p · 12.0 KB)' Foreground='#7E8999' FontSize='11.2' VerticalAlignment='Center'/>
+                                <TextBlock Text='3. 机内中文音效库（菜单重构 · 告别插电脑刷槽位）' Foreground='#F0F3F7' FontSize='12.8' FontWeight='Bold'/>
+                                <TextBlock x:Name='TxtSizeSfxLib' Text='  (sfx.s5p · 12.1 KB)' Foreground='#7E8999' FontSize='11' VerticalAlignment='Center'/>
                             </StackPanel>
-                            <TextBlock Text='告别原版“电脑写死槽位、换声必拔卡”！点上方按钮一次批量导入最多 64 首，机内 00→27 顺序直白命名、自动扫描免刷新、中文名先试听再保存（重启自动生效，可静音对焦音；通用 3.0.1~3.5.0，勿手动直拷 SFX）。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
+                            <TextBlock Text='告别原版“电脑写死槽位、换声必拔卡”！点上方按钮批量导入最多 64 首，机内 00→27 顺序直白命名、中文名先试听再保存、重启自动生效（通用 3.0.1~3.5.0，勿手动直拷 SFX）。' Foreground='#9BA7B8' FontSize='11' Margin='0,2.5,0,0' TextWrapping='Wrap' LineHeight='15.5'/>
                         </StackPanel>
                     </DockPanel>
                 </CheckBox>
 
-                <!-- 选项 4：左侧栏默认焦点优化（可选替换 S5_DK.BIN） -->
-                <CheckBox x:Name='ChkFocusCore' Style='{StaticResource OptionCheckBox}' IsChecked='False' Margin='0,0,0,7'>
+                <!-- 选项 4：动作线稿与彩色参考照片小窗（重力横竖屏 + 触控选图与拖动） -->
+                <CheckBox x:Name='ChkPoseRef' Style='{StaticResource OptionCheckBox}' IsChecked='True' Margin='0,0,0,6'>
+                    <DockPanel>
+                        <Border x:Name='PillPoseRef' DockPanel.Dock='Right' Background='#232A35' BorderBrush='#364050' BorderThickness='1'
+                                CornerRadius='10' Padding='9,2.5' VerticalAlignment='Center' Margin='10,0,0,0'>
+                            <TextBlock x:Name='TxtPillPoseRef' Text='未检测' Foreground='#8B95A5' FontSize='11' FontWeight='SemiBold'/>
+                        </Border>
+                        <StackPanel>
+                            <StackPanel Orientation='Horizontal'>
+                                <TextBlock Text='4. 取景动作线稿与参考图小窗（重力横竖屏 · 触控选图/拖动）' Foreground='#F0F3F7' FontSize='12.8' FontWeight='Bold'/>
+                                <TextBlock x:Name='TxtSizePoseRef' Text='  (pose.s5p · 28.6 KB)' Foreground='#34D399' FontSize='11' VerticalAlignment='Center'/>
+                            </StackPanel>
+                            <TextBlock Text='取景叠加去底透明动作线稿 + 彩色参考小窗！支持重力感应自动横竖屏、小窗自由触控拖动与 65%/80%/100% 三档缩放、随机 1/2/4 张触屏直点选图、5 视角与半按隐藏（通用 3.0.1~3.5.0）。' Foreground='#9BA7B8' FontSize='11' Margin='0,2.5,0,0' TextWrapping='Wrap' LineHeight='15.5'/>
+                        </StackPanel>
+                    </DockPanel>
+                </CheckBox>
+
+                <!-- 选项 5：左侧栏默认焦点优化（可选替换 S5_DK.BIN） -->
+                <CheckBox x:Name='ChkFocusCore' Style='{StaticResource OptionCheckBox}' IsChecked='False' Margin='0,0,0,6'>
                     <DockPanel>
                         <Border x:Name='PillFocusCore' DockPanel.Dock='Right' Background='#232A35' BorderBrush='#364050' BorderThickness='1'
                                 CornerRadius='10' Padding='9,2.5' VerticalAlignment='Center' Margin='10,0,0,0'>
@@ -1114,15 +1877,15 @@ namespace DeployCleanSD
                         </Border>
                         <StackPanel>
                             <StackPanel Orientation='Horizontal'>
-                                <TextBlock Text='4. 菜单交互优化：打开后先选左侧功能栏' Foreground='#F0F3F7' FontSize='13' FontWeight='Bold'/>
-                                <TextBlock x:Name='TxtSizeCore' Text='  (S5_DK.BIN · 82.9 KB)' Foreground='#F0AD14' FontSize='11.2' VerticalAlignment='Center'/>
+                                <TextBlock Text='5. 菜单交互优化：打开后先选左侧功能栏' Foreground='#F0F3F7' FontSize='12.8' FontWeight='Bold'/>
+                                <TextBlock x:Name='TxtSizeCore' Text='  (S5_DK.BIN · 双版自适应)' Foreground='#F0AD14' FontSize='11' VerticalAlignment='Center'/>
                             </StackPanel>
-                            <TextBlock Text='原版进 Luminol 会直入 LUT，切插件得先按左键退出；装此项后默认停在左侧栏直接挑插件。内置 3.2.2 旧版与 3.5.0 触摸新版双核心，插卡自动匹配绝不跨版覆盖（自动备份 S5_DK.BAK，随时可还原）。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
+                            <TextBlock Text='原版进 Luminol 会直入 LUT，切插件得先按左键退出；装此项后默认停在左侧栏直接挑插件。内置 3.2.2 与 3.5.0 双核心插卡自动匹配（自动备份 S5_DK.BAK，随时可还原）。' Foreground='#9BA7B8' FontSize='11' Margin='0,2.5,0,0' TextWrapping='Wrap' LineHeight='15.5'/>
                         </StackPanel>
                     </DockPanel>
                 </CheckBox>
 
-                <!-- 选项 5：LUT 上限扩容至 512 个（仅适配 S5助手 3.5.0） -->
+                <!-- 选项 6：LUT 上限扩容至 512 个（仅适配 S5助手 3.5.0） -->
                 <CheckBox x:Name='ChkLut512' Style='{StaticResource OptionCheckBox}' IsChecked='False'>
                     <DockPanel>
                         <Border x:Name='PillLut512' DockPanel.Dock='Right' Background='#232A35' BorderBrush='#364050' BorderThickness='1'
@@ -1131,14 +1894,16 @@ namespace DeployCleanSD
                         </Border>
                         <StackPanel>
                             <StackPanel Orientation='Horizontal'>
-                                <TextBlock Text='5. LUT 上限扩容至 512 个（仅 S5助手 3.5.0）' Foreground='#F0F3F7' FontSize='13' FontWeight='Bold'/>
-                                <TextBlock x:Name='TxtSizeLut512' Text='  (lut17.s5p · 67.7 KB)' Foreground='#F0AD14' FontSize='11.2' VerticalAlignment='Center'/>
+                                <TextBlock Text='6. LUT 上限扩容至 512 个（仅 S5助手 3.5.0）' Foreground='#F0F3F7' FontSize='12.8' FontWeight='Bold'/>
+                                <TextBlock x:Name='TxtSizeLut512' Text='  (lut17.s5p · 67.7 KB)' Foreground='#F0AD14' FontSize='11' VerticalAlignment='Center'/>
                             </StackPanel>
-                            <TextBlock Text='原版最多只识别 256 个 LUT（3.5.0 画廊 286 款装不下），装此项后上限翻倍至 512 个，完整保留 3.5.0 格调跟随与双 LUT 叠加（自动备份原版 lut17.bak，随时可一键还原）。' Foreground='#9BA7B8' FontSize='11.2' Margin='0,3,0,0' TextWrapping='Wrap' LineHeight='16.5'/>
+                            <TextBlock Text='原版最多只识别 256 个 LUT（3.5.0 画廊 286 款装不下），装此项后上限翻倍至 512 个，完整保留 3.5.0 格调跟随与双 LUT 叠加（自动备份 lut17.bak，随时可还原）。' Foreground='#9BA7B8' FontSize='11' Margin='0,2.5,0,0' TextWrapping='Wrap' LineHeight='15.5'/>
                         </StackPanel>
                     </DockPanel>
                 </CheckBox>
-            </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
         </Border>
 
         <!-- 安全风险提示条 -->
@@ -1526,12 +2291,13 @@ namespace DeployCleanSD
         private CheckBox _chkCleanSd;
         private CheckBox _chkMenuKey;
         private CheckBox _chkSfxLib;
+        private CheckBox _chkPoseRef;
         private CheckBox _chkFocusCore;
         private CheckBox _chkLut512;
-        private Border _pillCleanSd, _pillMenuKey, _pillSfxLib, _pillFocusCore, _pillLut512;
-        private TextBlock _txtPillCleanSd, _txtPillMenuKey, _txtPillSfxLib, _txtPillFocusCore, _txtPillLut512;
-        private TextBlock _txtSizeCleanSd, _txtSizeMenuKey, _txtSizeSfxLib, _txtSizeCore, _txtSizeLut512;
-        private Button _btnRefresh, _btnOpenDir, _btnOnlineAudio, _btnImportAudio, _btnDeploy, _btnUninstall, _btnCheckUpdate, _btnAbout;
+        private Border _pillCleanSd, _pillMenuKey, _pillSfxLib, _pillPoseRef, _pillFocusCore, _pillLut512;
+        private TextBlock _txtPillCleanSd, _txtPillMenuKey, _txtPillSfxLib, _txtPillPoseRef, _txtPillFocusCore, _txtPillLut512;
+        private TextBlock _txtSizeCleanSd, _txtSizeMenuKey, _txtSizeSfxLib, _txtSizePoseRef, _txtSizeCore, _txtSizeLut512;
+        private Button _btnRefresh, _btnOpenDir, _btnOnlineAudio, _btnImportAudio, _btnImportPoses, _btnImportRefs, _btnDeploy, _btnUninstall, _btnCheckUpdate, _btnAbout;
         private RichTextBox _rtbLog;
 
         private readonly ObservableCollection<DriveItemViewModel> _drives = new ObservableCollection<DriveItemViewModel>();
@@ -1544,6 +2310,7 @@ namespace DeployCleanSD
         private byte[] _cleanSdBytes;
         private byte[] _menuKeyBytes;
         private byte[] _sfxBytes;
+        private byte[] _poseBytes;
         private byte[] _coreBytes;
         private byte[] _core350Bytes;
         private byte[] _lut512Bytes;
@@ -1551,12 +2318,14 @@ namespace DeployCleanSD
         private uint _cleanSdCrc32;
         private uint _menuKeyCrc32;
         private uint _sfxCrc32;
+        private uint _poseCrc32;
         private uint _coreL1Crc32;
         private uint _core350L1Crc32;
         private uint _lut512Crc32;
         private Version _cleanSdVer;
         private Version _menuKeyVer;
         private Version _sfxVer;
+        private Version _poseVer;
         private Version _coreL1Ver;
         private Version _core350L1Ver;
         private Version _lut512Ver;
@@ -1626,23 +2395,27 @@ namespace DeployCleanSD
             _chkCleanSd = (CheckBox)_win.FindName("ChkCleanSd");
             _chkMenuKey = (CheckBox)_win.FindName("ChkMenuKey");
             _chkSfxLib = (CheckBox)_win.FindName("ChkSfxLib");
+            _chkPoseRef = (CheckBox)_win.FindName("ChkPoseRef");
             _chkFocusCore = (CheckBox)_win.FindName("ChkFocusCore");
             _chkLut512 = (CheckBox)_win.FindName("ChkLut512");
 
             _pillCleanSd = (Border)_win.FindName("PillCleanSd");
             _pillMenuKey = (Border)_win.FindName("PillMenuKey");
             _pillSfxLib = (Border)_win.FindName("PillSfxLib");
+            _pillPoseRef = (Border)_win.FindName("PillPoseRef");
             _pillFocusCore = (Border)_win.FindName("PillFocusCore");
             _pillLut512 = (Border)_win.FindName("PillLut512");
             _txtPillCleanSd = (TextBlock)_win.FindName("TxtPillCleanSd");
             _txtPillMenuKey = (TextBlock)_win.FindName("TxtPillMenuKey");
             _txtPillSfxLib = (TextBlock)_win.FindName("TxtPillSfxLib");
+            _txtPillPoseRef = (TextBlock)_win.FindName("TxtPillPoseRef");
             _txtPillFocusCore = (TextBlock)_win.FindName("TxtPillFocusCore");
             _txtPillLut512 = (TextBlock)_win.FindName("TxtPillLut512");
 
             _txtSizeCleanSd = (TextBlock)_win.FindName("TxtSizeCleanSd");
             _txtSizeMenuKey = (TextBlock)_win.FindName("TxtSizeMenuKey");
             _txtSizeSfxLib = (TextBlock)_win.FindName("TxtSizeSfxLib");
+            _txtSizePoseRef = (TextBlock)_win.FindName("TxtSizePoseRef");
             _txtSizeCore = (TextBlock)_win.FindName("TxtSizeCore");
             _txtSizeLut512 = (TextBlock)_win.FindName("TxtSizeLut512");
 
@@ -1650,6 +2423,8 @@ namespace DeployCleanSD
             _btnOpenDir = (Button)_win.FindName("BtnOpenDir");
             _btnOnlineAudio = (Button)_win.FindName("BtnOnlineAudio");
             _btnImportAudio = (Button)_win.FindName("BtnImportAudio");
+            _btnImportPoses = (Button)_win.FindName("BtnImportPoses");
+            _btnImportRefs = (Button)_win.FindName("BtnImportRefs");
             _btnDeploy = (Button)_win.FindName("BtnDeploy");
             _btnUninstall = (Button)_win.FindName("BtnUninstall");
             _btnCheckUpdate = (Button)_win.FindName("BtnCheckUpdate");
@@ -1664,6 +2439,8 @@ namespace DeployCleanSD
             _chkMenuKey.Unchecked += (s, e) => UpdateActionButtons();
             _chkSfxLib.Checked += (s, e) => UpdateActionButtons();
             _chkSfxLib.Unchecked += (s, e) => UpdateActionButtons();
+            _chkPoseRef.Checked += (s, e) => UpdateActionButtons();
+            _chkPoseRef.Unchecked += (s, e) => UpdateActionButtons();
             _chkFocusCore.Checked += (s, e) => UpdateActionButtons();
             _chkFocusCore.Unchecked += (s, e) => UpdateActionButtons();
             _chkLut512.Checked += (s, e) => UpdateActionButtons();
@@ -1673,6 +2450,8 @@ namespace DeployCleanSD
             _btnOpenDir.Click += (s, e) => OpenSelectedDrive();
             _btnOnlineAudio.Click += (s, e) => ShowOnlineSoundLibrary();
             _btnImportAudio.Click += (s, e) => BatchImportAudio();
+            _btnImportPoses.Click += (s, e) => ImportPosePackToSd();
+            _btnImportRefs.Click += (s, e) => BatchImportRefPhotos();
             _btnDeploy.Click += (s, e) => DeploySelected();
             _btnUninstall.Click += (s, e) => UninstallSelected();
             _btnCheckUpdate.Click += (s, e) => OnCheckUpdateClicked();
@@ -1692,8 +2471,33 @@ namespace DeployCleanSD
                 if (src != null) src.AddHook(WndProc);
             };
 
+            _win.AllowDrop = true;
+            _win.DragOver += (s, e) =>
+            {
+                e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+                e.Handled = true;
+            };
+            _win.Drop += (s, e) =>
+            {
+                if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+                var files = e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (files == null || files.Length == 0) return;
+                OnFilesDroppedOnWindow(files);
+            };
+
             LoadAllPayloads();
             RefreshDrives(false);
+
+            if (args != null && args.Length >= 3 && args[0] == "--test-pose-zip")
+            {
+                PosePackHelper.PosePackInfo ti;
+                string terr;
+                if (!PosePackHelper.TryResolveAnySource(args[1], out ti, out terr))
+                    throw new InvalidOperationException("TryResolveAnySource failed: " + terr);
+                long tb; int pc; bool cr;
+                PosePackHelper.InstallToSd(ti, args[2], out tb, out pc, out cr);
+                return;
+            }
 
             bool isPreview = (args != null && args.Length >= 2 && args[0] == "--render-preview");
             if (!isPreview)
@@ -1814,6 +2618,21 @@ namespace DeployCleanSD
                 _txtSizeSfxLib.Text = "  (未找到 sfx.s5p)";
             }
 
+            _poseBytes = LoadAsset("pose.s5p");
+            if (_poseBytes != null && LuminolAbi.TryReadPluginHeader(_poseBytes, out abi, out _poseCrc32))
+            {
+                _poseVer = LuminolAbi.TryExtractEmbeddedVersion(_poseBytes, "pose");
+                string vStr = _poseVer != null ? ("v" + _poseVer.ToString(3)) : "v1.0.0";
+                _txtSizePoseRef.Text = string.Format("  (pose.s5p · {0} · {1:F1} KB)", vStr, _poseBytes.Length / 1024.0);
+                ready++;
+            }
+            else
+            {
+                _chkPoseRef.IsChecked = false;
+                _chkPoseRef.IsEnabled = false;
+                _txtSizePoseRef.Text = "  (未找到 pose.s5p)";
+            }
+
             _coreBytes = LoadAsset("S5_DK.BIN");
             _core350Bytes = LoadAsset("S5_DK_350.BIN");
             uint coreAbi;
@@ -1862,16 +2681,17 @@ namespace DeployCleanSD
                 _txtSizeLut512.Text = "  (未找到 lut17_512.s5p)";
             }
 
-            _txtPluginBadge.Text = string.Format("ABI v{0} · {1}/5 模块就绪", _pluginAbiMajor, ready);
-            if (ready == 5)
+            _txtPluginBadge.Text = string.Format("ABI v{0} · {1}/6 模块就绪", _pluginAbiMajor, ready);
+            if (ready == 6)
             {
                 _pluginBadgeBorder.Background = AppBrushes.GreenBg;
                 _pluginBadgeBorder.BorderBrush = AppBrushes.GreenBorder;
                 _txtPluginBadge.Foreground = AppBrushes.Green;
-                AppendLog("就绪", string.Format("已加载全部 5 模块（通用插件 cleansd v{0} / menukey v{1} / sfx v{2}；双版 L1 核心；3.5.0 LUT512 v{3}）。",
+                AppendLog("就绪", string.Format("已加载全部 6 模块（通用插件 cleansd v{0} / menukey v{1} / sfx v{2} / pose v{3}；双版 L1 核心；3.5.0 LUT512 v{4}）。",
                     _cleanSdVer != null ? _cleanSdVer.ToString(3) : "?",
                     _menuKeyVer != null ? _menuKeyVer.ToString(3) : "?",
                     _sfxVer != null ? _sfxVer.ToString(3) : "?",
+                    _poseVer != null ? _poseVer.ToString(3) : "?",
                     _lut512Ver != null ? _lut512Ver.ToString(3) : "?"), AppBrushes.Green);
             }
             else
@@ -1879,7 +2699,7 @@ namespace DeployCleanSD
                 _pluginBadgeBorder.Background = AppBrushes.AmberBg;
                 _pluginBadgeBorder.BorderBrush = AppBrushes.AmberBorder;
                 _txtPluginBadge.Foreground = AppBrushes.Amber;
-                AppendLog("提示", string.Format("当前加载了 {0}/5 个可用模块。", ready), AppBrushes.Amber);
+                AppendLog("提示", string.Format("当前加载了 {0}/6 个可用模块。", ready), AppBrushes.Amber);
             }
         }
 
@@ -1982,6 +2802,17 @@ namespace DeployCleanSD
                     if (lutFile) LuminolAbi.TryReadPluginFileHeader(lutPath, out lutAbi, out lutCrc);
                     Version lut512Ver = lutFile ? LuminolAbi.TryExtractFileVersion(lutPath, "lut512") : null;
 
+                    string posePath = Path.Combine(modsDir, "pose.s5p");
+                    bool poseFile = File.Exists(posePath);
+                    bool poseInList = ListContains(listTxt, "pose.s5p");
+                    uint poseAbi, poseCrc = 0u;
+                    if (poseFile) LuminolAbi.TryReadPluginFileHeader(posePath, out poseAbi, out poseCrc);
+                    Version poseVer = poseFile ? LuminolAbi.TryExtractFileVersion(posePath, "pose") : null;
+                    bool hasPosePack = File.Exists(Path.Combine(root, @"POSES\INDEX.BIN")) ||
+                                       File.Exists(Path.Combine(root, @"LUMIX\POSES\INDEX.BIN"));
+                    bool hasRefPack = File.Exists(Path.Combine(root, @"REFS\INDEX.BIN")) ||
+                                      File.Exists(Path.Combine(root, @"LUMIX\REFS\INDEX.BIN"));
+
                     bool compat = hasS5Dk && coreValid && coreAbi == _pluginAbiMajor;
                     bool mismatch = hasS5Dk && (!coreValid || coreAbi != _pluginAbiMajor);
 
@@ -2002,6 +2833,7 @@ namespace DeployCleanSD
                         int installedCnt = ((cleanFile && cleanInList) ? 1 : 0) +
                                            ((mkeyFile && mkeyInList) ? 1 : 0) +
                                            ((sfxFile && sfxInList && sfxVer != null) ? 1 : 0) +
+                                           ((poseFile && poseInList) ? 1 : 0) +
                                            (hasL1Core ? 1 : 0) +
                                            ((lutFile && lutInList && lut512Ver != null) ? 1 : 0);
                         pillText = installedCnt > 0 ? string.Format("兼容 · 已装 {0} 项", installedCnt) : "兼容 · 待部署";
@@ -2045,6 +2877,8 @@ namespace DeployCleanSD
                         MenuKeyFileExists = mkeyFile, MenuKeyInList = mkeyInList, MenuKeyCrc32 = mkeyCrc, MenuKeyVer = mkeyVer,
                         SfxFileExists = sfxFile, SfxBakExists = sfxBak, SfxInList = sfxInList, SfxCrc32 = sfxCrc, SfxVer = sfxVer,
                         Lut512FileExists = lutFile, Lut512BakExists = lutBak, Lut512InList = lutInList, Lut512Crc32 = lutCrc, Lut512Ver = lut512Ver,
+                        PoseFileExists = poseFile, PoseInList = poseInList, PoseCrc32 = poseCrc, PoseVer = poseVer,
+                        HasPosePack = hasPosePack, HasRefPack = hasRefPack,
                         IsCompatible = compat, IsAbiMismatch = mismatch
                     });
                 }
@@ -2139,16 +2973,21 @@ namespace DeployCleanSD
                 SetPill(_pillCleanSd, _txtPillCleanSd, "待插卡", AppBrushes.NeutralBg, AppBrushes.NeutralBorder, AppBrushes.TextMuted);
                 SetPill(_pillMenuKey, _txtPillMenuKey, "待插卡", AppBrushes.NeutralBg, AppBrushes.NeutralBorder, AppBrushes.TextMuted);
                 SetPill(_pillSfxLib, _txtPillSfxLib, "待插卡", AppBrushes.NeutralBg, AppBrushes.NeutralBorder, AppBrushes.TextMuted);
+                SetPill(_pillPoseRef, _txtPillPoseRef, "待插卡", AppBrushes.NeutralBg, AppBrushes.NeutralBorder, AppBrushes.TextMuted);
                 SetPill(_pillFocusCore, _txtPillFocusCore, "待插卡", AppBrushes.NeutralBg, AppBrushes.NeutralBorder, AppBrushes.TextMuted);
                 SetPill(_pillLut512, _txtPillLut512, "待插卡", AppBrushes.NeutralBg, AppBrushes.NeutralBorder, AppBrushes.TextMuted);
                 _btnOpenDir.IsEnabled = false;
                 _btnImportAudio.IsEnabled = false;
+                _btnImportPoses.IsEnabled = false;
+                _btnImportRefs.IsEnabled = false;
                 UpdateActionButtons();
                 return;
             }
 
             _btnOpenDir.IsEnabled = true;
             _btnImportAudio.IsEnabled = true;
+            _btnImportPoses.IsEnabled = true;
+            _btnImportRefs.IsEnabled = true;
 
             UpdatePluginVersionPill(_pillCleanSd, _txtPillCleanSd,
                 entry.CleanSdFileExists, entry.CleanSdInList, entry.CleanSdVer, entry.CleanSdCrc32,
@@ -2161,6 +3000,14 @@ namespace DeployCleanSD
             UpdatePluginVersionPill(_pillSfxLib, _txtPillSfxLib,
                 entry.SfxFileExists, entry.SfxInList, entry.SfxVer, entry.SfxCrc32,
                 _sfxVer, _sfxCrc32);
+
+            UpdatePluginVersionPill(_pillPoseRef, _txtPillPoseRef,
+                entry.PoseFileExists, entry.PoseInList, entry.PoseVer, entry.PoseCrc32,
+                _poseVer, _poseCrc32);
+            if (entry.PoseFileExists && entry.PoseInList && !entry.HasPosePack && !entry.HasRefPack)
+            {
+                SetPill(_pillPoseRef, _txtPillPoseRef, "已装(缺图库)", AppBrushes.AmberBg, AppBrushes.AmberBorder, AppBrushes.Amber);
+            }
 
             Version targetL1Ver = (entry.CoreSeries == 2 && _core350Bytes != null) ? _core350L1Ver : _coreL1Ver;
             if (entry.CoreSeries == 2 && _core350Bytes != null)
@@ -2237,8 +3084,11 @@ namespace DeployCleanSD
             }
             else if (entry.IsCompatible)
             {
-                _txtCardStatus.Text = string.Format("已识别：{0}（ABI v{1}）— 模块 1~3 通用适配，模块 4 自动匹配对应版本核心。",
-                    entry.CoreSeriesLabel, _pluginAbiMajor);
+                string packHint = (entry.HasPosePack || entry.HasRefPack)
+                    ? string.Format(" · 图库: {0}{1}", entry.HasPosePack ? "动作库✓ " : "", entry.HasRefPack ? "参考照✓" : "")
+                    : "";
+                _txtCardStatus.Text = string.Format("已识别：{0}（ABI v{1}）— 模块 1~4 通用适配，模块 5 自动匹配核心{2}",
+                    entry.CoreSeriesLabel, _pluginAbiMajor, packHint);
                 _txtCardStatus.Foreground = AppBrushes.Green;
             }
             else
@@ -2256,6 +3106,7 @@ namespace DeployCleanSD
             if (_chkCleanSd.IsChecked == true) n++;
             if (_chkMenuKey.IsChecked == true) n++;
             if (_chkSfxLib.IsChecked == true) n++;
+            if (_chkPoseRef.IsChecked == true) n++;
             if (_chkFocusCore.IsChecked == true) n++;
             if (_chkLut512.IsChecked == true) n++;
             return n;
@@ -2741,6 +3592,197 @@ namespace DeployCleanSD
                 okCnt > 0 ? MessageBoxImage.Information : MessageBoxImage.Warning);
         }
 
+        private void OnFilesDroppedOnWindow(string[] paths)
+        {
+            if (paths == null || paths.Length == 0) return;
+            PosePackHelper.PosePackInfo poseInfo = null;
+            string lastErr = null;
+            foreach (string p in paths)
+            {
+                if (PosePackHelper.TryResolveAnySource(p, out poseInfo, out lastErr))
+                    break;
+            }
+            if (poseInfo == null)
+            {
+                AppendLog("提示", "拖入的项目不是动作库压缩包(.zip)或动作库目录（若需打包参考照片请点「打包参考照片」按钮）。", AppBrushes.Amber);
+                return;
+            }
+            var entry = GetValidatedDrive();
+            if (entry == null) return;
+
+            string srcKind = poseInfo.IsZip ? "ZIP 压缩包（自动解压）" : "动作库目录";
+            var ans = MessageBox.Show(
+                _win,
+                string.Format("识别到拖入的动作线稿图库（{0}）：\n{1}\n\n• 规模：{2} 分类 / {3} 款动作（{4} 个 PAK）\n• 目标：{5}POSES\\\n\n是否立即写入到 SD 卡？",
+                    srcKind, poseInfo.SourcePath, poseInfo.NumCats, poseInfo.NumPoses, poseInfo.PakCount, entry.RootPath),
+                "拖入写入动作图库",
+                MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.Yes);
+            if (ans == MessageBoxResult.Yes)
+                ExecutePosePackInstall(poseInfo, entry);
+        }
+
+        private void ExecutePosePackInstall(PosePackHelper.PosePackInfo info, DriveItemViewModel entry)
+        {
+            try
+            {
+                long totalBytes;
+                int pakCnt;
+                bool copiedDemoRefs;
+                PosePackHelper.InstallToSd(info, entry.RootPath, out totalBytes, out pakCnt, out copiedDemoRefs);
+
+                string dstPoseDir = Path.Combine(entry.RootPath, "POSES");
+                string modeTag = info.IsZip ? "ZIP 自动解压写入" : "目录复制写入";
+                AppendLog("动作库", string.Format("[{0}] 已写入 {1} 分类 / {2} 款动作（{3} 个 PAK，共 {4:F1} MB）到 {5}{6}",
+                    modeTag, info.NumCats, info.NumPoses, pakCnt, totalBytes / (1024.0 * 1024.0), dstPoseDir,
+                    copiedDemoRefs ? "，并附带写入默认参考照示例" : ""), AppBrushes.Green);
+                RefreshDrives(false);
+
+                MessageBox.Show(
+                    _win,
+                    string.Format("动作线稿图库写入成功！（{0}）\n\n• 来源：{1}\n• 目标：{2}\n• 规模：{3} 分类 / {4} 张动作（{5} 个 PAK · {6:F1} MB）{7}\n\n" +
+                        "请确保同时勾选并安装了第 4 项「取景动作线稿与参考图小窗（pose.s5p）」。",
+                        modeTag, info.SourcePath, dstPoseDir, info.NumCats, info.NumPoses, pakCnt, totalBytes / (1024.0 * 1024.0),
+                        copiedDemoRefs ? "\n• 已自动附带写入 6 张示例彩色参考图到 REFS\\（随时可用「打包参考照片」替换为自己的照片）" : ""),
+                    "动作图库写入完成",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch (Exception ex)
+            {
+                AppendLog("错误", "动作图库写入失败：" + ex.Message, AppBrushes.Red);
+                MessageBox.Show(_win, "动作图库写入失败：\n" + ex.Message, "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        private void ImportPosePackToSd()
+        {
+            var entry = GetValidatedDrive();
+            if (entry == null) return;
+
+            PosePackHelper.PosePackInfo info = PosePackHelper.FindDefaultSource();
+            if (info != null)
+            {
+                string kindText = info.IsZip ? "压缩包 (ZIP · 自动解压)" : "本地目录";
+                var useDef = MessageBox.Show(
+                    _win,
+                    string.Format("自动检测到动作线稿图库 [{0}]：\n{1}\n• 规模：{2} 分类 / {3} 款动作（{4} 个 PAK）\n\n点击「是」直接写入到 {5}POSES\\；\n点击「否」手动选择其他 .zip 压缩包或其他目录导入。",
+                        kindText, info.SourcePath, info.NumCats, info.NumPoses, info.PakCount, entry.RootPath),
+                    "写入透明动作线稿图库（POSES）",
+                    MessageBoxButton.YesNoCancel, MessageBoxImage.Question, MessageBoxResult.Yes);
+                if (useDef == MessageBoxResult.Cancel) return;
+                if (useDef == MessageBoxResult.No) info = null;
+            }
+
+            if (info == null)
+            {
+                var ofd = new OpenFileDialog
+                {
+                    Title = "选择动作库压缩包 (.zip) 或其他目录中的 INDEX.BIN / CAT*.PAK",
+                    Filter = "动作库压缩包或目录索引 (*.zip;INDEX.BIN;*.PAK)|*.zip;INDEX.BIN;*.PAK|ZIP 压缩包 (*.zip)|*.zip|动作图库索引 (INDEX.BIN)|INDEX.BIN|所有文件 (*.*)|*.*",
+                    Multiselect = false
+                };
+                if (ofd.ShowDialog(_win) != true) return;
+
+                string err;
+                if (!PosePackHelper.TryResolveAnySource(ofd.FileName, out info, out err))
+                {
+                    MessageBox.Show(_win,
+                        "所选文件无法识别为有效动作库：\n" + err +
+                        "\n\n提示：\n• 支持直接选择 .zip 动作库压缩包（任意子目录层级均可自动解压）\n• 或进入已解压目录选择其中的 INDEX.BIN / 任意 CAT*.PAK 文件\n• 也可直接将 .zip 或整个 POSES/LUMIX 文件夹拖入工具箱窗口。",
+                        "动作库校验失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+            }
+
+            ExecutePosePackInstall(info, entry);
+        }
+
+        private void BatchImportRefPhotos()
+        {
+            var entry = GetValidatedDrive();
+            if (entry == null) return;
+
+            var ofd = new OpenFileDialog
+            {
+                Title = "多选本地彩色参考照片（JPG/PNG/BMP），自动缩放到 1/6 屏幕并打包写入 REFS.PAK",
+                Filter = "常见图片 (*.jpg;*.jpeg;*.png;*.bmp)|*.jpg;*.jpeg;*.png;*.bmp|所有文件 (*.*)|*.*",
+                Multiselect = true
+            };
+            if (ofd.ShowDialog(_win) != true || ofd.FileNames == null || ofd.FileNames.Length == 0)
+                return;
+
+            string refsDir = Path.Combine(entry.RootPath, "REFS");
+            var entries = new List<RefPhotoPacker.RefEntry>();
+            if (File.Exists(Path.Combine(refsDir, "INDEX.BIN")) && File.Exists(Path.Combine(refsDir, "REFS.PAK")))
+            {
+                var existing = RefPhotoPacker.LoadExisting(refsDir);
+                if (existing.Count > 0)
+                {
+                    var mode = MessageBox.Show(
+                        _win,
+                        string.Format("检测到 SD 卡已有 {0} 张参考照片。\n\n点击「是」追加新照片到现有列表后面；\n点击「否」清空旧参考图并用本次选择的新照片替换。",
+                            existing.Count),
+                        "选择导入方式（追加 / 替换）",
+                        MessageBoxButton.YesNoCancel, MessageBoxImage.Question, MessageBoxResult.Yes);
+                    if (mode == MessageBoxResult.Cancel) return;
+                    if (mode == MessageBoxResult.Yes) entries.AddRange(existing);
+                }
+            }
+
+            int okCnt = 0, failCnt = 0;
+            var summary = new List<string>();
+            foreach (string file in ofd.FileNames)
+            {
+                if (entries.Count >= 256)
+                {
+                    failCnt++;
+                    summary.Add("✗ 已达上限 256 张，跳过：" + Path.GetFileName(file));
+                    continue;
+                }
+                string err;
+                var converted = RefPhotoPacker.ConvertImageFile(file, out err);
+                if (converted == null)
+                {
+                    failCnt++;
+                    AppendLog("跳过", string.Format("{0} 打包失败：{1}", Path.GetFileName(file), err), AppBrushes.Red);
+                    summary.Add(string.Format("✗ {0}（{1}）", Path.GetFileName(file), err));
+                    continue;
+                }
+                entries.Add(converted);
+                okCnt++;
+                summary.Add(string.Format("✓ {0} → {1}×{2}", converted.Title, converted.Width, converted.Height));
+            }
+
+            if (okCnt == 0)
+            {
+                MessageBox.Show(_win, "没有成功转换任何图片：\n\n" + string.Join("\n", summary.Take(10)), "打包失败",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            try
+            {
+                RefPhotoPacker.SavePack(refsDir, entries);
+                AppendLog("参考图", string.Format("已打包写入 {0} 张参考照到 {1}\\REFS.PAK（本次新增 {2} 张，跳过 {3} 张）。",
+                    entries.Count, refsDir, okCnt, failCnt), AppBrushes.Green);
+                RefreshDrives(false);
+
+                string preview = string.Join("\n", summary.Take(12));
+                if (summary.Count > 12) preview += string.Format("\n... 以及其余 {0} 张", summary.Count - 12);
+                MessageBox.Show(
+                    _win,
+                    string.Format("彩色参考照片小窗图库已写入成功！\n\n• 目录：{0}\n• 卡内总数：{1} 张（本次新增 {2}，失败 {3}）\n\n{4}\n\n" +
+                        "插卡开机后在取景页按 DISP+Q 或点击底部触控浮标开启「彩色参考图小窗」：轻点小窗切图，按住拖动即可任意摆放位置，旋转机身自动切换横竖屏！",
+                        refsDir, entries.Count, okCnt, failCnt, preview),
+                    "参考照片打包完成",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            catch (Exception ex)
+            {
+                AppendLog("错误", "写入 REFS.PAK 失败：" + ex.Message, AppBrushes.Red);
+                MessageBox.Show(_win, "写入 REFS.PAK 失败：\n" + ex.Message, "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
         private void ShowAboutDialog()
         {
             var about = (Window)XamlReader.Parse(AboutWindowXaml);
@@ -2758,8 +3800,8 @@ namespace DeployCleanSD
                 "  • cleansd.s5p — 安全清卡插件 v{1}（{2:N0} 字节）\n" +
                 "  • menukey.s5p — Luminol 菜单快捷键插件 v{3}（{4:N0} 字节）\n" +
                 "  • sfx.s5p — 机内中文音效库与重构菜单 v{5}（{6:N0} 字节）\n" +
-                "  • S5_DK.BIN (3.2.2 版) — 适配 S5助手 3.0.1~3.2.2（v{7} · {8:N0} 字节）\n" +
-                "  • S5_DK.BIN (3.5.0 版) — 适配 S5助手 3.5.0 触摸菜单/插件管理（v{9} · {10:N0} 字节）\n" +
+                "  • pose.s5p — 取景动作线稿与参考小窗（重力横竖屏+触控拖动）v{7}（{8:N0} 字节）\n" +
+                "  • S5_DK.BIN (3.2.2/3.5.0 双版) — 左侧栏焦点优化核心（v{9}/{10}）\n" +
                 "  • lut17_512.s5p — LUT 512 上限扩容版（仅 3.5.0 · v{11} · {12:N0} 字节）",
                 _pluginAbiMajor,
                 _cleanSdVer != null ? _cleanSdVer.ToString(3) : "?",
@@ -2768,10 +3810,10 @@ namespace DeployCleanSD
                 _menuKeyBytes != null ? _menuKeyBytes.Length : 0,
                 _sfxVer != null ? _sfxVer.ToString(3) : "?",
                 _sfxBytes != null ? _sfxBytes.Length : 0,
+                _poseVer != null ? _poseVer.ToString(3) : "?",
+                _poseBytes != null ? _poseBytes.Length : 0,
                 _coreL1Ver != null ? _coreL1Ver.ToString(3) : "?",
-                _coreBytes != null ? _coreBytes.Length : 0,
                 _core350L1Ver != null ? _core350L1Ver.ToString(3) : "?",
-                _core350Bytes != null ? _core350Bytes.Length : 0,
                 _lut512Ver != null ? _lut512Ver.ToString(3) : "?",
                 _lut512Bytes != null ? _lut512Bytes.Length : 0);
 
@@ -3074,9 +4116,10 @@ namespace DeployCleanSD
             bool doClean = _chkCleanSd.IsChecked == true && _cleanSdBytes != null;
             bool doKey = _chkMenuKey.IsChecked == true && _menuKeyBytes != null;
             bool doSfx = _chkSfxLib.IsChecked == true && _sfxBytes != null;
+            bool doPose = _chkPoseRef.IsChecked == true && _poseBytes != null;
             bool doCore = _chkFocusCore.IsChecked == true && selectedCoreBytes != null;
             bool doLut512 = _chkLut512.IsChecked == true && _lut512Bytes != null;
-            if (!doClean && !doKey && !doSfx && !doCore && !doLut512) return;
+            if (!doClean && !doKey && !doSfx && !doPose && !doCore && !doLut512) return;
 
             if (entry.Lut512Ver != null)
             {
@@ -3191,7 +4234,7 @@ namespace DeployCleanSD
                 string listTxt = Path.Combine(modsDir, "LIST.TXT");
                 var doneItems = new List<string>();
 
-                if (doClean || doKey || doSfx || doLut512) Directory.CreateDirectory(modsDir);
+                if (doClean || doKey || doSfx || doPose || doLut512) Directory.CreateDirectory(modsDir);
 
                 if (doClean)
                 {
@@ -3225,6 +4268,17 @@ namespace DeployCleanSD
                     AddToListTxt(listTxt, "sfx.s5p");
                     Directory.CreateDirectory(Path.Combine(entry.RootPath, "SFX"));
                     doneItems.Add(string.Format("• 自定义音效插件（sfx.s5p v{0}）", _sfxVer != null ? _sfxVer.ToString(3) : "2.3.0"));
+                }
+
+                if (doPose)
+                {
+                    string dst = Path.Combine(modsDir, "pose.s5p");
+                    File.WriteAllBytes(dst, _poseBytes);
+                    AppendLog("OK", "已写入动作与参考图插件（触控版）：" + dst, AppBrushes.Green);
+                    AddToListTxt(listTxt, "pose.s5p");
+                    Directory.CreateDirectory(Path.Combine(entry.RootPath, "POSES"));
+                    Directory.CreateDirectory(Path.Combine(entry.RootPath, "REFS"));
+                    doneItems.Add(string.Format("• 取景动作线稿与参考图插件（pose.s5p v{0}）", _poseVer != null ? _poseVer.ToString(3) : "1.0.0"));
                 }
 
                 if (doCore)
@@ -3262,8 +4316,17 @@ namespace DeployCleanSD
 
                 string tip = "部署成功！已完成：\n" + string.Join("\n", doneItems) + "\n\n后续步骤：\n" +
                     "1. 在 Windows 右下角「安全弹出」" + entry.RootPath + " 后插回相机；\n";
-                if (doKey) tip += "2. 进 Luminol →「全局设置 → 按键映射」为「唤起 Luminol 菜单」绑定实体键；\n";
-                if (doClean) tip += (doKey ? "3. " : "2. ") + "安全清卡前请先备份重要照片，清完建议按提示重启相机。";
+                int stepNo = 2;
+                if (doPose && !entry.HasPosePack && !entry.HasRefPack)
+                {
+                    tip += string.Format("{0}. 尚未检测到动作/参考图库，请点界面上方「写入动作库」或「打包参考照片」导入图库；\n", stepNo++);
+                }
+                else if (doPose)
+                {
+                    tip += string.Format("{0}. 取景时按 DISP+Q 打开快捷面板（或在 Luminol →「动作参考」开启，支持背屏触控点选）；\n", stepNo++);
+                }
+                if (doKey) tip += string.Format("{0}. 进 Luminol →「全局设置 → 按键映射」为「唤起 Luminol 菜单」绑定实体键；\n", stepNo++);
+                if (doClean) tip += string.Format("{0}. 安全清卡前请先备份重要照片，清完建议按提示重启相机。", stepNo++);
 
                 MessageBox.Show(_win, tip, "部署成功", MessageBoxButton.OK, MessageBoxImage.Information);
             }
@@ -3282,14 +4345,16 @@ namespace DeployCleanSD
             bool doClean = _chkCleanSd.IsChecked == true;
             bool doKey = _chkMenuKey.IsChecked == true;
             bool doSfx = _chkSfxLib.IsChecked == true;
+            bool doPose = _chkPoseRef.IsChecked == true;
             bool doCore = _chkFocusCore.IsChecked == true;
             bool doLut512 = _chkLut512.IsChecked == true;
-            if (!doClean && !doKey && !doSfx && !doCore && !doLut512) return;
+            if (!doClean && !doKey && !doSfx && !doPose && !doCore && !doLut512) return;
 
             var actions = new List<string>();
             if (doClean) actions.Add("• 卸载安全清卡插件（cleansd.s5p）");
             if (doKey) actions.Add("• 卸载菜单快捷键插件（menukey.s5p）");
             if (doSfx) actions.Add(entry.SfxBakExists ? "• 从 sfx.bak 还原原版 sfx.s5p" : "• 卸载增强版提示音插件（sfx.s5p）");
+            if (doPose) actions.Add("• 卸载动作与参考图插件（pose.s5p，保留 POSES/REFS 图库文件）");
             if (doCore) actions.Add("• 从 S5_DK.BAK 还原原版 S5_DK.BIN");
             if (doLut512) actions.Add("• 从 MODS\\lut17.bak 还原原版 lut17.s5p（256 上限）");
 
@@ -3333,6 +4398,13 @@ namespace DeployCleanSD
                         if (File.Exists(p)) { File.Delete(p); AppendLog("OK", "已删除 " + p, AppBrushes.Green); }
                         RemoveFromListTxt(listTxt, "sfx.s5p");
                     }
+                }
+
+                if (doPose)
+                {
+                    string p = Path.Combine(modsDir, "pose.s5p");
+                    if (File.Exists(p)) { File.Delete(p); AppendLog("OK", "已删除 " + p, AppBrushes.Green); }
+                    RemoveFromListTxt(listTxt, "pose.s5p");
                 }
 
                 if (doCore)
